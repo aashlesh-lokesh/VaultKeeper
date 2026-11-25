@@ -1,0 +1,28 @@
+# VaultKeeper configuration.
+# Relative paths are resolved against THIS file's folder (not the current
+# working directory), so every launcher (CLI, MCP Inspector, tests) agrees.
+
+allowed_roots:
+  - ../sandbox                 # every file operation is confined to these folders
+
+db_path: ../data/vaultkeeper.db   # transaction log; must be OUTSIDE allowed_roots
+trash_dir_name: .vaultkeeper_trash
+
+limits:
+  max_list_entries: 500
+  max_search_results: 200
+  max_search_scanned: 20000    # stop walking huge trees
+  read_default_chars: 4000
+  read_max_chars: 20000        # hard cap; larger requests are clamped
+  max_ops_per_batch: 200
+  proposal_ttl_minutes: 15
+
+agent:
+  max_tool_rounds: 15          # stop runaway tool loops
+  max_tool_result_chars: 8000  # truncate tool output before sending to the LLM
+
+llm:
+  max_retries: 4
+  backoff_base_seconds: 1.0
+  backoff_max_seconds: 20
+  request_timeout_seconds: 60

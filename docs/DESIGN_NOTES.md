@@ -387,3 +387,75 @@ Newest phase at the bottom.
     invalid.
 - **PathGuard additions:** `in_trash(path)`, plus public `is_link_stat` and `is_ordinary_stat`, so walks
   apply exactly the same link and "ordinary entry" rules as the guard.
+
+### D12. File Ops MCP server (`src/vaultkeeper/fileops/server.py`)
+- **Launch** (stdio; installed by `uv sync` as a console script):
+
+  ```
+  uv run vaultkeeper-fileops                       # config: VAULTKEEPER_CONFIG, else config/config.yaml
+  uv run vaultkeeper-fileops --config path/to.yaml # explicit config (relative to the CWD, D8)
+  ```
+
+  The sandbox must exist first (`uv run python scripts/make_sandbox.py`). Otherwise startup fails with
+  `ROOT_UNAVAILABLE` and a hint on stderr, exit code 2. A config error also exits 2, also on stderr.
+- **MCP Inspector** (Node is on PATH; the package is fetched by `npx` on first use):
+
+  ```
+  npx @modelcontextprotocol/inspector uv run vaultkeeper-fileops
+  ```
+
+  This opens the Inspector UI, which spawns the server over stdio. **Tools → List Tools** shows the four
+  tools; try `list_directory` with no arguments, then reuse an entry's `path` in `get_file_info`.
+  (Documented, not exercised by the automated suite; the stdio smoke test covers the same transport.)
+- **Thin adapter.** `build_server(config, ops=None)` builds one `ReadOnlyOps` and registers exactly
+  `list_directory`, `get_file_info`, `search_files` and `read_text_file` as closures over it. The
+  argument names, defaults and result dicts are `ReadOnlyOps`'s own (D11), and tests assert that every
+  MCP payload equals the direct call. Tests inject a temporary `Config`, so no test reads the real
+  sandbox. The server does **not** load `.env` and does **not** require provider credentials: nothing in
+  it reads an API key. That does not mean its process can never *contain* keys: like any child process,
+  it inherits whatever environment variables its launcher has (an MCP client, the CLI agent, a shell
+  that sourced `.env`).
+- **Errors in one place.** `_call()` turns `VaultError` (including `PathError`) into `ToolError(str(exc))`.
+  `str(VaultError)` is already `"<CODE>: <message>"`, so the code appears exactly once. What the client
+  actually receives (checked through the real client): `is_error=true`, no structured content, and
+  the text `Error executing tool <name>: <CODE>: <message>`. The SDK adds that prefix itself.
+- **SDK behavior worth knowing (mcp 2.3.0, probed before writing the server):**
+  - A tool returning `dict[str, Any]` is auto-detected as structured output. The client gets
+    `structured_content` (the dict) **and** a text block with the same dict as indented JSON, for
+    clients that only read text. The advertised output schema is a generic object.
+  - Any exception other than `ToolError`/`MCPError` is reported to the client only as
+    `Error executing tool <name>`; the traceback goes to the server log. Internal details don't leak (tested).
+  - **Arguments are validated by pydantic before the tool runs, and lax mode coerces**: `"5"`, `True` and
+    `2.0` all became an `int`. That would bypass `ReadOnlyOps`' own strict checks. Every parameter is
+    therefore `Annotated[..., Field(strict=True)]`, which rejects those values and leaves the JSON schema
+    unchanged (tested). Type errors come back as an SDK validation message rather than
+    `INVALID_ARGUMENT`. Value errors (e.g. `min_size > max_size`) still come from `ReadOnlyOps` with
+    their code.
+  - **Unknown argument names were silently ignored.** The SDK builds each tool's argument model with
+    pydantic's default `extra="ignore"`, and `@tool()` has no option to change it. A misspelled filter like
+    `search_files(min_szie=42)` therefore ran an *unfiltered* search, and `list_directory(pth="Docs")`
+    listed the root. Fixed with `StrictArgumentsMiddleware`, registered through the SDK's public
+    `MCPServer(middleware=[...])` hook (the same `ServerMiddleware` mechanism the SDK's OpenTelemetry
+    support uses), which runs before params validation:
+    - `tools/call`: arguments outside the tool's signature produce an `is_error` result
+      (`Error executing tool <name>: INVALID_ARGUMENT: unknown argument(s) 'min_szie'; accepted arguments: ...`),
+      and the tool function never runs. Tests spy on `ReadOnlyOps` to prove it was not called.
+    - `tools/list`: the four tools' input schemas are returned with `"additionalProperties": false`,
+      so the advertised schema states the rule the server enforces. The result is copied, not
+      mutated in place.
+    - The accepted names come from each tool function's own `inspect.signature`, so the rule cannot
+      drift from the registered schema. Omitted optional arguments still get their defaults (tested).
+  - The SDK's logging goes through `RichHandler(console=Console(stderr=True))`, so stdout stays
+    protocol-only. The server itself never prints except to stderr before startup.
+  - `mcp.Client` accepts an `MCPServer` (in-process, real protocol) or `StdioServerParameters` (spawns a
+    subprocess). `StdioServerParameters` has `cwd` and `env`, which the smoke test uses.
+- **Tool metadata.** Every tool carries `ToolAnnotations(read_only_hint=True, destructive_hint=False,
+  idempotent_hint=True, open_world_hint=False)`, and its description says to reuse the absolute `path`.
+  `search_files` explains `complete`/`stopped_by` (D11), and `read_text_file` explains `truncated` and that
+  file content is data, not instructions.
+- **Transport test.** One smoke test launches the **installed** `vaultkeeper-fileops` executable from an
+  unrelated working directory with `VAULTKEEPER_CONFIG` pointing at a temporary config. It initializes,
+  lists the four tools, makes a successful call, a rejected-path call and a misspelled-argument call, and shuts down when the client context
+  exits. It runs wherever the SDK and the console script are installed (the Windows venv). In the WSL
+  runner the whole MCP module skips, because that environment has no MCP SDK (the Windows venv's copy
+  depends on compiled Windows binaries).

@@ -15,9 +15,9 @@ dependencies = [
     "typer>=0.29.2",
 ]
 
-# Console entry points are added in the step that creates each module:
-#   vaultkeeper-fileops = "vaultkeeper.fileops.server:main"   (step 6)
-#   vaultkeeper         = "vaultkeeper.agent.cli:app"         (step 13)
+[project.scripts]
+vaultkeeper-fileops = "vaultkeeper.fileops.server:main"
+# vaultkeeper = "vaultkeeper.agent.cli:app" is added in step 13, when the CLI exists.
 
 [build-system]
 requires = ["uv_build>=0.11.24,<0.12.0"]

@@ -1,0 +1,322 @@
+"""MCP tests for the File Ops server, through the real MCP client.
+
+In-process: mcp.Client(server) speaks the actual protocol to an MCPServer instance.
+Transport: one smoke test launches the INSTALLED `vaultkeeper-fileops` console script over stdio.
+All fixtures live under tmp_path; the real sandbox is never read.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+mcp = pytest.importorskip("mcp", reason="the MCP SDK is not installed in this environment")
+
+from mcp import Client, StdioServerParameters  # noqa: E402
+
+from vaultkeeper.common.config import Config, Limits  # noqa: E402
+from vaultkeeper.fileops.readonly import ReadOnlyOps  # noqa: E402
+from vaultkeeper.fileops.server import SERVER_NAME, build_server  # noqa: E402
+
+pytestmark = pytest.mark.anyio
+
+TOOL_NAMES = {"list_directory", "get_file_info", "search_files", "read_text_file"}
+
+
+@pytest.fixture
+def anyio_backend() -> str:
+    return "asyncio"
+
+
+@pytest.fixture
+def root(tmp_path: Path) -> Path:
+    root = tmp_path / "sandbox"
+    (root / "Docs").mkdir(parents=True)
+    (root / "Docs" / "report.pdf").write_bytes(b"p" * 100)
+    (root / "Docs" / "notes.txt").write_text("hello notes, this is longer than ten chars", encoding="utf-8")
+    (root / "Photos").mkdir()
+    (root / "Photos" / "IMG_1.jpg").write_bytes(b"j" * 1000)
+    (tmp_path / "outside").mkdir()
+    (tmp_path / "outside" / "secret.txt").write_text("secret", encoding="utf-8")
+    return root
+
+
+@pytest.fixture
+def config(root: Path, tmp_path: Path) -> Config:
+    return Config(
+        config_path=tmp_path / "config.yaml",
+        allowed_roots=(root.resolve(),),
+        db_path=tmp_path / "data" / "vk.db",
+        limits=Limits(read_default_chars=10, read_max_chars=20),
+    )
+
+
+@pytest.fixture
+def ops(config: Config) -> ReadOnlyOps:
+    return ReadOnlyOps(config)
+
+
+@pytest.fixture
+def server(config: Config, ops: ReadOnlyOps):
+    return build_server(config, ops)
+
+
+def payload(result) -> dict[str, Any]:
+    """The structured result, checked against the JSON text block the SDK also sends."""
+    assert result.is_error is False, [getattr(c, "text", c) for c in result.content]
+    assert json.loads(result.content[0].text) == result.structured_content
+    return result.structured_content
+
+
+def error_text(result) -> str:
+    assert result.is_error is True
+    assert result.structured_content is None
+    return " ".join(c.text for c in result.content)
+
+
+# --- discovery -----------------------------------------------------------------------------------
+
+
+async def test_lists_exactly_the_four_read_only_tools(server):
+    async with Client(server) as client:
+        tools = {t.name: t for t in (await client.list_tools()).tools}
+    assert set(tools) == TOOL_NAMES
+    for tool in tools.values():
+        assert tool.annotations.read_only_hint is True and tool.annotations.destructive_hint is False
+        assert "path" in tool.description
+
+
+async def test_input_schemas_preserve_names_types_and_defaults(server):
+    async with Client(server) as client:
+        schemas = {t.name: t.input_schema for t in (await client.list_tools()).tools}
+
+    listing = schemas["list_directory"]
+    assert set(listing["properties"]) == {"path"}
+    assert listing["properties"]["path"]["type"] == "string" and listing["properties"]["path"]["default"] == ""
+    assert not listing.get("required")
+
+    assert schemas["get_file_info"]["required"] == ["path"]
+
+    search = schemas["search_files"]
+    assert list(search["properties"]) == [
+        "query", "path", "extensions", "modified_after", "modified_before", "min_size", "max_size"
+    ]
+    assert search["properties"]["query"]["default"] == ""
+    assert not search.get("required")
+    assert {"type": "integer"} in search["properties"]["min_size"]["anyOf"]
+    assert {"items": {"type": "string"}, "type": "array"} in search["properties"]["extensions"]["anyOf"]
+
+    read = schemas["read_text_file"]
+    assert read["required"] == ["path"]
+    assert {"type": "integer"} in read["properties"]["max_chars"]["anyOf"]
+    assert read["properties"]["max_chars"]["default"] is None
+
+
+# --- payloads match ReadOnlyOps exactly ------------------------------------------------------------
+
+
+async def test_list_directory_with_omitted_path(server, ops):
+    async with Client(server) as client:
+        result = payload(await client.call_tool("list_directory", {}))
+    assert result == ops.list_directory()
+    assert [e["name"] for e in result["entries"]] == ["Docs", "Photos"]
+
+
+async def test_get_file_info_reusing_an_absolute_path(server, ops):
+    async with Client(server) as client:
+        listing = payload(await client.call_tool("list_directory", {"path": "Docs"}))
+        report = next(e for e in listing["entries"] if e["name"] == "report.pdf")
+        info = payload(await client.call_tool("get_file_info", {"path": report["path"]}))
+    assert info == report == ops.get_file_info("Docs/report.pdf")
+
+
+async def test_filtered_search(server, ops):
+    args = {"query": "", "extensions": ["pdf", "jpg"], "min_size": 100, "max_size": 1000}
+    async with Client(server) as client:
+        result = payload(await client.call_tool("search_files", args))
+    assert result == ops.search_files(**args)
+    assert [m["rel"] for m in result["matches"]] == ["Docs/report.pdf", "Photos/IMG_1.jpg"]
+    assert result["complete"] is True and result["stopped_by"] is None
+
+
+async def test_truncated_read_with_default_and_clamped_limits(server, ops):
+    async with Client(server) as client:
+        default = payload(await client.call_tool("read_text_file", {"path": "Docs/notes.txt"}))
+        clamped = payload(await client.call_tool("read_text_file", {"path": "Docs/notes.txt", "max_chars": 1000}))
+    assert default == ops.read_text_file("Docs/notes.txt")
+    assert default["chars"] == 10 and default["truncated"] is True and default["max_chars"] == 10
+    assert clamped == ops.read_text_file("Docs/notes.txt", 1000)
+    assert clamped["max_chars"] == 20 and clamped["truncated"] is True
+
+
+# --- errors --------------------------------------------------------------------------------------
+
+
+async def test_rejected_path_is_a_tool_error_with_the_code_once(server):
+    async with Client(server) as client:
+        text = error_text(await client.call_tool("read_text_file", {"path": "../outside/secret.txt"}))
+    assert text.count("PATH_OUTSIDE_ROOTS") == 1
+    assert "outside the allowed folders" in text
+    assert "secret" not in text.replace("secret.txt", "")  # no file content leaks into the error
+
+
+@pytest.mark.parametrize(
+    "tool, args, code",
+    [
+        ("list_directory", {"path": "Docs/report.pdf"}, "NOT_A_DIRECTORY"),
+        ("get_file_info", {"path": "Docs/missing.txt"}, "NOT_FOUND"),
+        ("search_files", {"min_size": 10, "max_size": 5}, "INVALID_ARGUMENT"),
+        ("read_text_file", {"path": "Docs"}, "NOT_A_FILE"),
+        ("get_file_info", {"path": "Docs/a?b"}, "PATH_INVALID"),
+    ],
+)
+async def test_every_anticipated_failure_maps_to_a_coded_tool_error(server, tool, args, code):
+    async with Client(server) as client:
+        text = error_text(await client.call_tool(tool, args))
+    assert text.count(code) == 1
+    assert f"{code}: " in text
+
+
+@pytest.mark.parametrize(
+    "tool, args",
+    [
+        ("read_text_file", {"path": "Docs/notes.txt", "max_chars": "5"}),
+        ("read_text_file", {"path": "Docs/notes.txt", "max_chars": True}),
+        ("read_text_file", {"path": "Docs/notes.txt", "max_chars": 2.0}),
+        ("search_files", {"min_size": "10"}),
+        ("search_files", {"extensions": "pdf"}),
+        ("get_file_info", {"path": 5}),
+        ("get_file_info", {}),
+    ],
+)
+async def test_arguments_are_validated_strictly_not_coerced(server, tool, args):
+    async with Client(server) as client:
+        result = await client.call_tool(tool, args)
+    assert result.is_error is True  # "5", True and 2.0 are NOT silently turned into ints
+
+
+# --- unknown argument names ------------------------------------------------------------------------
+
+
+def spy_on(monkeypatch, ops: ReadOnlyOps, method: str) -> list:
+    """Record every call that actually reaches ReadOnlyOps.<method>."""
+    calls: list = []
+    real = getattr(ops, method)
+
+    def spy(*args, **kwargs):
+        calls.append((args, kwargs))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(ops, method, spy)
+    return calls
+
+
+async def test_advertised_schemas_forbid_unknown_arguments(server):
+    async with Client(server) as client:
+        schemas = {t.name: t.input_schema for t in (await client.list_tools()).tools}
+    assert set(schemas) == TOOL_NAMES
+    assert all(schema["additionalProperties"] is False for schema in schemas.values())
+
+
+async def test_misspelled_search_filter_is_rejected_before_the_search_runs(server, ops, monkeypatch):
+    calls = spy_on(monkeypatch, ops, "search_files")
+    async with Client(server) as client:
+        text = error_text(await client.call_tool("search_files", {"query": "", "min_szie": 42}))
+    assert calls == []  # ReadOnlyOps.search_files was never called
+    assert text.count("INVALID_ARGUMENT") == 1
+    assert "'min_szie'" in text and "min_size" in text  # names the typo and the real argument
+
+
+async def test_misspelled_optional_path_is_rejected_not_defaulted(server, ops, monkeypatch):
+    calls = spy_on(monkeypatch, ops, "list_directory")
+    async with Client(server) as client:
+        text = error_text(await client.call_tool("list_directory", {"pth": "Docs"}))
+    assert calls == []  # it did NOT silently list the root instead of Docs
+    assert text.count("INVALID_ARGUMENT") == 1 and "'pth'" in text
+
+
+@pytest.mark.parametrize(
+    "tool, args",
+    [
+        ("get_file_info", {"path": "Docs/report.pdf", "follow": True}),
+        ("read_text_file", {"path": "Docs/notes.txt", "maxChars": 5}),
+        ("search_files", {"extension": ["pdf"]}),
+    ],
+)
+async def test_unknown_argument_on_every_tool(server, ops, monkeypatch, tool, args):
+    calls = spy_on(monkeypatch, ops, tool)
+    async with Client(server) as client:
+        result = await client.call_tool(tool, args)
+    assert result.is_error is True and calls == []
+
+
+async def test_omitted_optional_arguments_still_use_defaults(server, ops, monkeypatch):
+    search_calls = spy_on(monkeypatch, ops, "search_files")
+    read_calls = spy_on(monkeypatch, ops, "read_text_file")
+    async with Client(server) as client:
+        search = payload(await client.call_tool("search_files", {}))
+        read = payload(await client.call_tool("read_text_file", {"path": "Docs/notes.txt"}))
+    assert search_calls == [(("",), {"path": None, "extensions": None, "modified_after": None,
+                                     "modified_before": None, "min_size": None, "max_size": None})]
+    assert read_calls == [(("Docs/notes.txt", None), {})]
+    assert search["returned"] > 0 and read["max_chars"] == 10  # read_default_chars
+
+
+async def test_unexpected_exceptions_are_left_to_the_sdk(config, ops, monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("internal detail that must not leak")
+
+    monkeypatch.setattr(ops, "get_file_info", boom)
+    async with Client(build_server(config, ops)) as client:
+        text = error_text(await client.call_tool("get_file_info", {"path": "Docs/report.pdf"}))
+    assert "internal detail" not in text
+    assert "get_file_info" in text
+
+
+# --- stdio transport: the installed console script ----------------------------------------------------
+
+
+def _installed_script() -> str | None:
+    found = shutil.which(SERVER_NAME)
+    if found:
+        return found
+    scripts = Path(sys.executable).parent
+    for name in (SERVER_NAME, f"{SERVER_NAME}.exe"):
+        if (scripts / name).exists():
+            return str(scripts / name)
+    return None
+
+
+async def test_stdio_console_script_from_another_working_directory(root: Path, tmp_path: Path):
+    script = _installed_script()
+    if script is None:
+        pytest.skip(f"the {SERVER_NAME} console script is not installed (run `uv sync`)")
+    config_file = tmp_path / "cfg" / "vk.yaml"
+    config_file.parent.mkdir()
+    config_file.write_text(
+        f"allowed_roots:\n  - '{root.resolve()}'\ndb_path: '{(tmp_path / 'data' / 'vk.db').resolve()}'\n",
+        encoding="utf-8",
+    )
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    env = {**os.environ, "VAULTKEEPER_CONFIG": str(config_file)}
+    params = StdioServerParameters(command=script, args=[], env=env, cwd=str(elsewhere))
+
+    async with Client(params) as client:  # initialize happens on entry
+        names = {t.name for t in (await client.list_tools()).tools}
+        listing = payload(await client.call_tool("list_directory", {}))
+        error = error_text(await client.call_tool("get_file_info", {"path": "../outside/secret.txt"}))
+        typo = error_text(await client.call_tool("search_files", {"min_szie": 42}))
+    # leaving the context shut the server down; reaching this line means it did so cleanly
+
+    assert names == TOOL_NAMES
+    assert typo.count("INVALID_ARGUMENT") == 1 and "'min_szie'" in typo  # enforced over stdio too
+    assert listing["path"] == root.resolve().as_posix()  # the temp config, not the real sandbox
+    assert [e["name"] for e in listing["entries"]] == ["Docs", "Photos"]
+    assert error.count("PATH_OUTSIDE_ROOTS") == 1

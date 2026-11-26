@@ -69,3 +69,49 @@ Newest phase at the bottom.
 ### D7. LLM model during development
 - `GROQ_MODEL=openai/gpt-oss-20b` is the **development** model. One model will be fixed (and recorded
   here) **before the Phase 5 eval**, so results are comparable across runs.
+
+### D8. Config loader (`src/vaultkeeper/common/config.py`)
+- **Which file is used**, first match wins:
+
+  | Source | Relative paths resolve against | Why |
+  |---|---|---|
+  | explicit path (e.g. `--config`) | the caller's **current working directory** | it's what a user typing a path on the command line expects |
+  | `VAULTKEEPER_CONFIG` (process environment only) | the **project root** | matches `.env.example` (`config/config.yaml`) and works from any CWD |
+  | default | `<project root>/config/config.yaml` | zero-config on a fresh checkout |
+
+  An empty or whitespace-only `VAULTKEEPER_CONFIG` counts as unset. The loader does **not** read
+  `.env` itself: loading `.env` into the environment is the entry point's job (CLI/LLM client), so the
+  loader stays a pure function of (path, environment).
+- **Paths inside the YAML** (`allowed_roots`, `db_path`) resolve against the **YAML file's folder**,
+  then go through `Path.resolve(strict=False)`. That normalizes `..`, follows any symlinks/junctions
+  that already exist, and does not require the path to exist.
+- **Read-only, works on a fresh checkout:** the loader never creates `sandbox/` or `data/`, and roots
+  don't need to exist yet. *Deviation from the plan*, which said to refuse missing roots: checking that
+  a root exists belongs to whatever uses it (PathGuard, step 4), so loading never depends on
+  generated folders.
+- **Validation:** every problem is collected and reported in one `ConfigError`, so you fix them all in
+  one pass.
+  - Unknown keys are errors, which catches typos like `max_ops_per_bach` that would otherwise be ignored.
+  - Integers must be real ints (YAML `true` is a Python `bool`, which is an `int` subclass, so it's rejected explicitly).
+  - Limits must be ≥ 1; `llm.max_retries` may be 0.
+  - Float settings accept ints, but must be finite and > 0.
+  - Relationships: `read_default_chars ≤ read_max_chars`, `max_search_results ≤ max_search_scanned`,
+    `backoff_base_seconds ≤ backoff_max_seconds`.
+- **Root and DB safety:**
+  - at least one root
+  - no filesystem/drive root and no home folder as a root
+  - roots must not overlap or repeat
+  - Windows drive-relative (`C:foo`) and root-relative (`\foo`) paths are rejected, because joining them to a base silently jumps to another drive or the drive root
+  - `db_path` must not be inside, or equal to, any root after resolution (case-insensitive on Windows, junctions followed), so the agent can never move or trash its own transaction log
+  - containment uses `os.path.commonpath` on `normcase`d strings, not `startswith`, so `sandbox2` is not "inside" `sandbox`
+- **`trash_dir_name`** must be a single folder name: no `/ \ :`, no NUL, not `.`/`..`, no leading or trailing
+  spaces, no trailing dot (Windows strips those, which would alias another name).
+- **Typed and immutable:** frozen dataclasses (`Config`, `Limits`, `AgentSettings`, `LLMSettings`). Defaults
+  live in the dataclasses, so omitted sections still load. Plain dataclasses rather than pydantic:
+  pydantic is installed (via `mcp`) but isn't a declared dependency, and the rules fit in a short
+  explicit function.
+- **`PROJECT_ROOT`** is derived from the module location (`parents[3]`). That's correct for a checkout,
+  where uv installs the project in editable mode. If the package were ever installed elsewhere,
+  `VAULTKEEPER_CONFIG` or an explicit path still works.
+- **Out of scope here:** provider credentials and fallback (LLM client, step 12); root existence and
+  marker protection (PathGuard, step 4).

@@ -1,0 +1,409 @@
+"""Tests for vaultkeeper.common.config. All files live under tmp_path; the real sandbox is never touched."""
+
+from __future__ import annotations
+
+import dataclasses
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from vaultkeeper.common import config as cfg
+from vaultkeeper.common.config import AgentSettings, ConfigError, Limits, LLMSettings, load_config, select_config_path
+
+windows_only = pytest.mark.skipif(os.name != "nt", reason="Windows-specific path behavior")
+
+MINIMAL = """\
+allowed_roots:
+  - ../sandbox
+db_path: ../data/vaultkeeper.db
+"""
+
+
+@pytest.fixture(autouse=True)
+def _no_env_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests must not depend on a VAULTKEEPER_CONFIG set in the developer's shell."""
+    monkeypatch.delenv(cfg.ENV_VAR, raising=False)
+
+
+@pytest.fixture
+def project(tmp_path: Path) -> Path:
+    """A fake fresh checkout: <project>/config/ exists, sandbox/ and data/ do not."""
+    root = tmp_path / "project"
+    (root / "config").mkdir(parents=True)
+    return root
+
+
+def write_config(project: Path, text: str, name: str = "config.yaml") -> Path:
+    path = project / "config" / name
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def error_of(path: Path | str | None = None) -> str:
+    with pytest.raises(ConfigError) as info:
+        load_config(path)
+    return str(info.value)
+
+
+# --- choosing the config file ----------------------------------------------------------------
+
+
+def test_explicit_path_wins_over_env(project: Path, monkeypatch: pytest.MonkeyPatch):
+    explicit = write_config(project, MINIMAL, "explicit.yaml")
+    other = write_config(project, MINIMAL, "other.yaml")
+    monkeypatch.setenv(cfg.ENV_VAR, str(other))
+    path, source = select_config_path(explicit)
+    assert path == explicit.resolve()
+    assert source == "explicit path"
+
+
+def test_env_used_when_no_explicit_path(project: Path, monkeypatch: pytest.MonkeyPatch):
+    from_env = write_config(project, MINIMAL, "env.yaml")
+    monkeypatch.setenv(cfg.ENV_VAR, str(from_env))
+    path, source = select_config_path()
+    assert path == from_env.resolve()
+    assert cfg.ENV_VAR in source
+
+
+def test_default_used_when_nothing_set(project: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(cfg, "PROJECT_ROOT", project)
+    path, source = select_config_path()
+    assert path == (project / "config" / "config.yaml").resolve()
+    assert source == "default location"
+
+
+@pytest.mark.parametrize("value", ["", "   "])
+def test_empty_env_var_counts_as_unset(project: Path, monkeypatch: pytest.MonkeyPatch, value: str):
+    monkeypatch.setattr(cfg, "PROJECT_ROOT", project)
+    monkeypatch.setenv(cfg.ENV_VAR, value)
+    path, source = select_config_path()
+    assert source == "default location"
+
+
+def test_relative_explicit_path_resolves_against_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    path, _ = select_config_path("settings/vk.yaml")
+    assert path == (work / "settings" / "vk.yaml").resolve()
+
+
+def test_relative_env_path_resolves_against_project_root_not_cwd(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    monkeypatch.setattr(cfg, "PROJECT_ROOT", project)
+    monkeypatch.setenv(cfg.ENV_VAR, "config/custom.yaml")
+    path, _ = select_config_path()
+    assert path == (project / "config" / "custom.yaml").resolve()
+
+
+def test_repository_default_config_loads(monkeypatch: pytest.MonkeyPatch):
+    """The committed config/config.yaml is valid and points at <repo>/sandbox and <repo>/data. Read-only."""
+    data_dir = cfg.PROJECT_ROOT / "data"
+    data_existed = data_dir.exists()
+    config = load_config()
+    assert config.config_path == (cfg.PROJECT_ROOT / "config" / "config.yaml").resolve()
+    assert config.allowed_roots == ((cfg.PROJECT_ROOT / "sandbox").resolve(),)
+    assert config.db_path == (cfg.PROJECT_ROOT / "data" / "vaultkeeper.db").resolve()
+    assert data_dir.exists() == data_existed  # loading never creates data/
+
+
+# --- path resolution -------------------------------------------------------------------------
+
+
+def test_yaml_paths_resolve_against_yaml_folder(project: Path):
+    config = load_config(write_config(project, MINIMAL))
+    assert config.allowed_roots == ((project / "sandbox").resolve(),)
+    assert config.db_path == (project / "data" / "vaultkeeper.db").resolve()
+
+
+def test_same_result_from_different_working_directories(project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    path = write_config(project, MINIMAL)
+    results = []
+    for name in ("cwd_a", "cwd_b"):
+        cwd = tmp_path / name
+        cwd.mkdir()
+        monkeypatch.chdir(cwd)
+        results.append(load_config(path))
+    assert results[0] == results[1]
+    assert results[0].allowed_roots == ((project / "sandbox").resolve(),)
+
+
+def test_absolute_paths_in_yaml_are_kept(project: Path, tmp_path: Path):
+    root = tmp_path / "abs_root"
+    db = tmp_path / "abs_data" / "log.db"
+    config = load_config(write_config(project, f"allowed_roots:\n  - '{root}'\ndb_path: '{db}'\n"))
+    assert config.allowed_roots == (root.resolve(),)
+    assert config.db_path == db.resolve()
+
+
+def test_dotdot_in_yaml_paths_is_normalized(project: Path):
+    text = "allowed_roots:\n  - ../x/../sandbox\ndb_path: ../data/./sub/../vaultkeeper.db\n"
+    config = load_config(write_config(project, text))
+    assert config.allowed_roots == ((project / "sandbox").resolve(),)
+    assert config.db_path == (project / "data" / "vaultkeeper.db").resolve()
+
+
+def test_fresh_checkout_loads_without_creating_folders(project: Path):
+    load_config(write_config(project, MINIMAL))
+    assert not (project / "sandbox").exists()
+    assert not (project / "data").exists()
+
+
+def test_multiple_roots_are_supported(project: Path):
+    text = "allowed_roots:\n  - ../sandbox\n  - ../photos\ndb_path: ../data/vk.db\n"
+    config = load_config(write_config(project, text))
+    assert config.allowed_roots == ((project / "sandbox").resolve(), (project / "photos").resolve())
+
+
+# --- typed values and defaults -----------------------------------------------------------------
+
+
+def test_defaults_when_optional_settings_omitted(project: Path):
+    config = load_config(write_config(project, MINIMAL))
+    assert config.trash_dir_name == ".vaultkeeper_trash"
+    assert config.limits == Limits()
+    assert config.agent == AgentSettings()
+    assert config.llm == LLMSettings()
+
+
+def test_partial_section_keeps_other_defaults(project: Path):
+    config = load_config(write_config(project, MINIMAL + "limits:\n  max_ops_per_batch: 50\n"))
+    assert config.limits.max_ops_per_batch == 50
+    assert config.limits.read_max_chars == Limits().read_max_chars
+
+
+def test_repository_config_values_parse_with_types(project: Path):
+    text = (cfg.PROJECT_ROOT / "config" / "config.yaml").read_text(encoding="utf-8")
+    config = load_config(write_config(project, text))
+    assert config.limits.read_default_chars == 4000
+    assert config.limits.proposal_ttl_minutes == 15
+    assert config.agent.max_tool_rounds == 15
+    # YAML reads "20" as an int; float settings are normalized to float.
+    assert config.llm.backoff_max_seconds == 20.0 and isinstance(config.llm.backoff_max_seconds, float)
+    assert isinstance(config.llm.request_timeout_seconds, float)
+
+
+def test_max_retries_may_be_zero(project: Path):
+    config = load_config(write_config(project, MINIMAL + "llm:\n  max_retries: 0\n"))
+    assert config.llm.max_retries == 0
+
+
+def test_config_is_immutable(project: Path):
+    config = load_config(write_config(project, MINIMAL))
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        config.db_path = Path("elsewhere.db")  # type: ignore[misc]
+
+
+# --- file-level errors ---------------------------------------------------------------------------
+
+
+def test_missing_explicit_file(project: Path):
+    message = error_of(project / "config" / "nope.yaml")
+    assert "not found" in message and "explicit path" in message
+
+
+def test_missing_file_from_env_names_the_variable(project: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv(cfg.ENV_VAR, str(project / "config" / "nope.yaml"))
+    message = error_of()
+    assert "not found" in message and cfg.ENV_VAR in message
+
+
+def test_directory_instead_of_file(project: Path):
+    assert "not a file" in error_of(project / "config")
+
+
+def test_unreadable_file(project: Path, monkeypatch: pytest.MonkeyPatch):
+    path = write_config(project, MINIMAL)
+
+    def deny(self: Path, *args, **kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(Path, "read_text", deny)
+    assert "cannot read" in error_of(path)
+
+
+def test_invalid_utf8(project: Path):
+    path = project / "config" / "config.yaml"
+    path.write_bytes(b"allowed_roots:\n  - \xff\xfe\n")
+    assert "UTF-8" in error_of(path)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["allowed_roots: [unclosed\n", "allowed_roots:\n  - a\n bad_indent: 1\n", "db_path: 'unterminated\n"],
+)
+def test_malformed_yaml(project: Path, text: str):
+    assert "malformed YAML" in error_of(write_config(project, text))
+
+
+@pytest.mark.parametrize("text, expected", [("", "empty"), ("# only a comment\n", "empty"), ("- a\n- b\n", "mapping")])
+def test_empty_or_non_mapping_file(project: Path, text: str, expected: str):
+    assert expected in error_of(write_config(project, text))
+
+
+# --- invalid settings ------------------------------------------------------------------------------
+
+
+def test_unknown_keys_are_rejected(project: Path):
+    text = MINIMAL + "allowed_root: typo\nlimits:\n  max_ops_per_bach: 5\n"
+    message = error_of(write_config(project, text))
+    assert "allowed_root: unknown setting" in message
+    assert "limits.max_ops_per_bach: unknown setting" in message
+
+
+@pytest.mark.parametrize(
+    "roots_yaml, expected",
+    [
+        ("", "allowed_roots: required"),
+        ("allowed_roots: []\n", "at least one"),
+        ("allowed_roots: ../sandbox\n", "must be a list"),
+        ("allowed_roots:\n  - ''\n", "non-empty string"),
+        ("allowed_roots:\n  - 42\n", "non-empty string"),
+    ],
+)
+def test_invalid_allowed_roots(project: Path, roots_yaml: str, expected: str):
+    message = error_of(write_config(project, roots_yaml + "db_path: ../data/vk.db\n"))
+    assert expected in message
+
+
+def test_filesystem_root_is_rejected_as_allowed_root(project: Path, tmp_path: Path):
+    anchor = Path(tmp_path.anchor)
+    text = f"allowed_roots:\n  - '{anchor}'\ndb_path: ../data/vk.db\n"
+    assert "filesystem/drive root" in error_of(write_config(project, text))
+
+
+def test_home_folder_is_rejected_as_allowed_root(project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("USERPROFILE", str(home))  # Windows
+    monkeypatch.setenv("HOME", str(home))  # POSIX
+    text = f"allowed_roots:\n  - '{home}'\ndb_path: ../data/vk.db\n"
+    assert "home folder" in error_of(write_config(project, text))
+
+
+@pytest.mark.parametrize("second", ["../sandbox/photos", "../sandbox", "../x/../sandbox"])
+def test_overlapping_or_duplicate_roots_are_rejected(project: Path, second: str):
+    text = f"allowed_roots:\n  - ../sandbox\n  - {second}\ndb_path: ../data/vk.db\n"
+    assert "overlap" in error_of(write_config(project, text))
+
+
+@windows_only
+@pytest.mark.parametrize("value", ["C:foo", "\\foo"])  # drive-relative, root-relative
+def test_drive_or_root_relative_paths_are_rejected(project: Path, value: str):
+    text = f"allowed_roots:\n  - '{value}'\ndb_path: '{value}\\vk.db'\n"
+    message = error_of(write_config(project, text))
+    assert "allowed_roots[0]" in message and "drive- or root-relative" in message
+    assert "db_path" in message
+
+
+@pytest.mark.parametrize("db", ["../sandbox/vk.db", "../sandbox/deep/er/vk.db", "../data/../sandbox/vk.db", "../sandbox"])
+def test_db_inside_allowed_root_is_rejected(project: Path, db: str):
+    text = f"allowed_roots:\n  - ../sandbox\ndb_path: {db}\n"
+    assert "inside allowed root" in error_of(write_config(project, text))
+
+
+@windows_only
+def test_db_inside_root_with_different_case_is_rejected(project: Path):
+    text = "allowed_roots:\n  - ../sandbox\ndb_path: ../SANDBOX/vk.db\n"
+    assert "inside allowed root" in error_of(write_config(project, text))
+
+
+@windows_only
+def test_db_inside_root_through_junction_is_rejected(project: Path):
+    sandbox = project / "sandbox"
+    sandbox.mkdir()
+    link = project / "innocent_data"
+    result = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(sandbox)], capture_output=True)
+    if result.returncode != 0:
+        pytest.skip("could not create a junction on this machine")
+    text = "allowed_roots:\n  - ../sandbox\ndb_path: ../innocent_data/vk.db\n"
+    assert "inside allowed root" in error_of(write_config(project, text))
+
+
+def test_db_in_sibling_folder_with_shared_prefix_is_allowed(project: Path):
+    # "sandbox2" starts with "sandbox" but is NOT inside it (the naive startswith trap).
+    config = load_config(write_config(project, "allowed_roots:\n  - ../sandbox\ndb_path: ../sandbox2/vk.db\n"))
+    assert config.db_path == (project / "sandbox2" / "vk.db").resolve()
+
+
+@pytest.mark.parametrize("db_yaml, expected", [("", "db_path: required"), ("db_path: ''\n", "non-empty string"), ("db_path: 5\n", "non-empty string")])
+def test_invalid_db_path(project: Path, db_yaml: str, expected: str):
+    assert expected in error_of(write_config(project, "allowed_roots:\n  - ../sandbox\n" + db_yaml))
+
+
+def test_db_path_that_is_a_directory_is_rejected(project: Path):
+    (project / "data").mkdir()
+    text = "allowed_roots:\n  - ../sandbox\ndb_path: ../data\n"
+    assert "is a directory" in error_of(write_config(project, text))
+
+
+@pytest.mark.parametrize("name", ["''", "a/b", "'a\\b'", "..", ".", "'C:'", "' trash'", "'trash '", "trash.", "123"])
+def test_trash_dir_name_must_be_a_single_folder_name(project: Path, name: str):
+    message = error_of(write_config(project, MINIMAL + f"trash_dir_name: {name}\n"))
+    assert "trash_dir_name" in message
+
+
+@pytest.mark.parametrize(
+    "section, key, value, expected",
+    [
+        ("limits", "max_list_entries", "0", "at least 1"),
+        ("limits", "max_list_entries", "-5", "at least 1"),
+        ("limits", "max_list_entries", "'500'", "whole number"),
+        ("limits", "max_list_entries", "true", "whole number"),
+        ("limits", "max_list_entries", "1.5", "whole number"),
+        ("limits", "proposal_ttl_minutes", "null", "whole number"),
+        ("agent", "max_tool_rounds", "0", "at least 1"),
+        ("llm", "max_retries", "-1", "at least 0"),
+        ("llm", "backoff_base_seconds", "0", "greater than 0"),
+        ("llm", "backoff_base_seconds", "-1.0", "greater than 0"),
+        ("llm", "request_timeout_seconds", ".inf", "must be a number"),
+        ("llm", "request_timeout_seconds", "fast", "must be a number"),
+        ("llm", "request_timeout_seconds", "false", "must be a number"),
+    ],
+)
+def test_invalid_numeric_settings(project: Path, section: str, key: str, value: str, expected: str):
+    message = error_of(write_config(project, MINIMAL + f"{section}:\n  {key}: {value}\n"))
+    assert f"{section}.{key}" in message and expected in message
+
+
+@pytest.mark.parametrize("section", ["limits", "agent", "llm"])
+def test_section_must_be_a_mapping(project: Path, section: str):
+    assert f"{section}: must be a mapping" in error_of(write_config(project, MINIMAL + f"{section}: 5\n"))
+
+
+@pytest.mark.parametrize(
+    "extra, expected",
+    [
+        ("limits:\n  read_default_chars: 30000\n  read_max_chars: 20000\n", "read_default_chars (30000) must be <="),
+        ("limits:\n  read_default_chars: 5000\n  read_max_chars: 4000\n", "read_default_chars (5000) must be <="),
+        ("limits:\n  max_search_results: 500\n  max_search_scanned: 100\n", "max_search_results (500) must be <="),
+        ("llm:\n  backoff_base_seconds: 30\n  backoff_max_seconds: 20\n", "backoff_base_seconds (30.0) must be <="),
+    ],
+)
+def test_relationships_between_settings(project: Path, extra: str, expected: str):
+    assert expected in error_of(write_config(project, MINIMAL + extra))
+
+
+def test_equal_read_caps_are_allowed(project: Path):
+    config = load_config(write_config(project, MINIMAL + "limits:\n  read_default_chars: 4000\n  read_max_chars: 4000\n"))
+    assert config.limits.read_default_chars == config.limits.read_max_chars == 4000
+
+
+def test_all_problems_are_reported_together(project: Path):
+    text = "allowed_roots:\n  - ../sandbox\ndb_path: ../sandbox/vk.db\ntrash_dir_name: a/b\nlimits:\n  max_list_entries: 0\n"
+    message = error_of(write_config(project, text))
+    assert "db_path" in message
+    assert "trash_dir_name" in message
+    assert "limits.max_list_entries" in message
+    assert "config.yaml" in message  # the error names the file that was loaded
+
+
+def test_non_string_yaml_keys_are_reported_not_crashing(project: Path):
+    message = error_of(write_config(project, MINIMAL + "1: x\nlimits:\n  2: y\n"))
+    assert "1: unknown setting" in message and "limits.2: unknown setting" in message

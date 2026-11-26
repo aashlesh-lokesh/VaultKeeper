@@ -159,3 +159,116 @@ Newest phase at the bottom.
 - **Alternative considered:** lowering `read_max_chars` to 8,000. Rejected because it ties a server
   limit to one particular client's prompt budget. The two serve different layers.
 - No agent code in step 3; this is a requirement recorded for step 13.
+
+### D10. PathGuard (`src/vaultkeeper/common/paths.py`)
+- **One choke point.** Every future File Ops tool turns raw path strings into a `SafePath` through
+  exactly one `PathGuard` method, and then acts **only on `SafePath.path`**, never on the original
+  string. What was validated is exactly what gets touched, which also makes lexical-vs-physical `..`
+  differences between Windows and POSIX irrelevant.
+
+  | Method | For | Link handling | Must exist | Protected |
+  |---|---|---|---|---|
+  | `resolve_read(p)` | list, info, search scope, read | follows links **all the way**; the final *target* must be inside a root | yes | trash (roots and the marker are readable) |
+  | `resolve_source(p)` | rename, move, trash | resolves the **parent** through links; the **last component is not followed** and must be an ordinary file or folder (`SYMLINK_NOT_SUPPORTED` for a symlink or junction, `UNSUPPORTED_ENTRY` otherwise) | yes | roots, root marker, trash |
+  | `resolve_destination(p)` | mkdir, move/rename target | resolves **existing ancestors** through links; the deepest existing one must be a folder (`NOT_A_DIRECTORY` otherwise); the new name keeps the **caller's spelling** | no (missing parents are fine below a folder) | roots, root marker, trash, checked for the caller's spelling *and* the entry that actually sits there |
+
+  `SafePath` carries `path`, `root`, `rel` (POSIX, `.` for the root), `exists`, `is_dir`, and, for
+  destinations, `existing` (the canonical path of whatever occupies that name, which on Windows may differ
+  in case: the basis for case-only renames and conflict detection later).
+- **Relative paths always resolve against `allowed_roots[0]`** (the default root), never the process
+  working directory. Other roots are addressed with absolute paths. A relative path whose final location
+  lands in another root (e.g. `../photos/x`) is accepted, because containment is about where a path
+  *ends up*, not how it was spelled.
+- **Why the source's last component is not followed:** if `move a.lnk` resolved the link, the
+  operation would move the *file the link points to*. That file could be anywhere, including outside the
+  roots, or it could be a protected file. Refusing link sources keeps the Phase 1 semantics simple and
+  safe. A later phase could allow "move the link itself" explicitly. Reads may follow links, because
+  only the final target's location matters for reading.
+- **Errors** are `PathError(code, message)` with stable codes: `PATH_INVALID`, `PATH_OUTSIDE_ROOTS`,
+  `PROTECTED_PATH`, `SYMLINK_NOT_SUPPORTED`, `UNSUPPORTED_ENTRY`, `NOT_FOUND`, `NOT_A_DIRECTORY`,
+  `PATH_INACCESSIBLE`, `ROOT_UNAVAILABLE`.
+- **What an outside path can reveal (narrow claim).** A different drive is rejected from the string
+  alone, without touching that drive. For a path on the same drive, the guard decides containment
+  *after* resolving, and **once a path has resolved outside the roots**, it reports `PATH_OUTSIDE_ROOTS`
+  rather than `NOT_FOUND`, `NOT_A_DIRECTORY` or `PROTECTED_PATH`. But resolving means inspecting each
+  existing component in order, and that walk can touch entries outside the roots before containment
+  is known. So an outside path can still surface:
+  - `PATH_INACCESSIBLE`, if a component along the way can't be inspected or resolved
+  - `NOT_FOUND`, for a broken link along the way
+  - on POSIX, `PATH_INVALID`, for `..` directly after an existing file
+
+  The guard does not claim to hide the existence or type of outside entries from those codes. Hiding
+  them fully would need containment decided before any filesystem access, which links make impossible.
+- **Inspection fails closed.** The guard never uses the error-swallowing `os.path.lexists`/`exists` or
+  non-strict `realpath`. Instead:
+  - `os.lstat` treats only `FileNotFoundError`/`NotADirectoryError` as "missing". Any other
+    `OSError` (permission denied, I/O error) is `PATH_INACCESSIBLE`, never "absent" and never "approved".
+  - Paths are resolved **component by component, left to right** (`lstat` each one; a symlink or
+    junction is followed with **strict** `realpath` before the next component). The existing part is
+    canonicalized with strict `realpath` and its type confirmed with `os.stat`, then the genuinely
+    missing tail is appended. Any failure in those steps is `PATH_INACCESSIBLE`. A link that `lstat`
+    sees but strict `realpath` can't follow (broken, or removed mid-check) is `NOT_FOUND`.
+  - A **source is approved only after its leaf is positively identified** by `lstat` as an ordinary
+    file or folder: a symlink/junction is `SYMLINK_NOT_SUPPORTED`; anything else, such as a FIFO, a device,
+    or any other reparse point like a cloud placeholder, is `UNSUPPORTED_ENTRY`.
+- **`..` keeps the operating system's meaning**, so a check can never select a different in-root file
+  than the OS would open for the same spelling:
+  - **Windows:** the Win32 API collapses `.` and `..` *lexically* before the filesystem sees a path
+    (`open(r"jlink\..\x")` opens the lexical `x`), so the guard normalizes with `normpath` first, then
+    walks.
+  - **POSIX:** the kernel follows components in order, so `dirlink/..` is the parent of the link's
+    *target*. The walk therefore follows an existing link **before** applying a later `..`, and a `..`
+    after an existing folder moves to its real parent.
+  - **Missing components (both):** a `..` right after a component that doesn't exist cancels that
+    pending name. There is nothing to follow, so the meaning is unambiguous, which keeps `New/Sub/../x`
+    → `New/x`.
+  - **Ambiguous (POSIX):** a `..` directly after an existing *file* (the kernel would fail with
+    `ENOTDIR`) is rejected with `PATH_INVALID` instead of guessing a lexical meaning.
+  - A trailing `..` is still rejected for sources and destinations, which must name the entry itself.
+  - Regression tests build `link → real/inner`, `real/target.txt` ("physical") and `target.txt` ("lexical")
+    inside the root and ask **the OS itself** which file `link/../target.txt` opens; all three methods must
+    agree with it (a POSIX symlink test, and a Windows junction counterpart).
+- **Backslash on POSIX:** a backslash is never valid inside a name (Windows rules apply everywhere), so on
+  POSIX it is treated as a separator. `Docs\a.txt` means the same thing on every OS.
+- **A destination under an existing file is rejected** (`NOT_A_DIRECTORY`). That covers both an
+  immediate file parent (`Docs/a.txt/x.txt`) and a file ancestor followed by more missing parts
+  (`Docs/a.txt/new/x.txt`). Missing folders below an existing folder are still accepted. Sources and reads
+  under a file are simply `NOT_FOUND`.
+- **String-level validation first** (`PATH_INVALID`), before touching the disk:
+  - empty or blank paths, NUL
+  - UNC and device prefixes (`\server\share`, `\?\`, `\.\`, `//`)
+  - Windows drive- and root-relative paths (reusing `config.path_string_problem`)
+  - **every typed component** checked with `config.folder_name_problem`, which covers `< > : " | ? *`
+    (so NTFS alternate data streams like `a.txt:secret` are rejected), reserved device names, and
+    trailing dots or spaces
+  - a source or destination ending in `..`
+
+  The Windows rules apply on every OS, as in D8.
+- **Canonical comparison:** the component walk above (OS-faithful `..`), strict `realpath` of the
+  existing part (follows symlinks/junctions, fixes case, expands 8.3 short names), then `normcase` +
+  `commonpath` via `config.is_within`. The result never contains `..`, which matters because `commonpath`
+  does not interpret it: an unresolved `root/new/../../x` through folders that don't exist yet would
+  otherwise look like it was inside the root. A test covers this.
+- **Roots** must exist when a `PathGuard` is built (`ROOT_UNAVAILABLE` otherwise); this is the check
+  deferred from the config loader (D8). Roots stay listable, and cannot be the source or destination
+  of a mutation under any spelling (`.`, `../sandbox`, other case).
+- **Marker protection (follow-up from D6):** `<root>/.vaultkeeper_sandbox` cannot be a source or a
+  destination, in any case and through any junction alias. It stays protected even if the marker
+  file has been deleted (so nothing can be created in its place). It is protected in every root,
+  because which root is "the sandbox" is not the guard's business. It remains readable. A file with
+  that name in a subfolder is ordinary. Trash (`<root>/<trash_dir_name>` and everything below it) is
+  protected for every check, as planned in §3. Only the executor writes there.
+- **Limits of a point-in-time check.** A `SafePath` is only true *at the moment it was made*. Between
+  propose and execute, or even between two operations in one batch, a folder can be replaced by a
+  junction, a file can appear at a destination, or a source can be deleted. Therefore:
+  1. the batch executor (step 9) must call `resolve_source`/`resolve_destination` **again immediately
+     before each mutation** and act on the fresh result;
+  2. destination conflicts are not the guard's job: it reports `exists`/`existing`, and the executor
+     must still use no-overwrite primitives;
+  3. a tiny race between the last check and the OS call remains (a classic TOCTOU). Locally, with a
+     single user, that is accepted and documented rather than solved with handle-based APIs.
+- **Platform notes:** creating symlinks on Windows needs Developer Mode or admin, so symlink tests skip
+  when that's not allowed; the equivalent junction tests (no privilege needed) cover the same cases on
+  Windows. The 8.3 short-name test skips on volumes where short names are disabled. The suite also runs
+  on POSIX (verified under WSL Ubuntu, Python 3.12), where the symlink tests and the POSIX `..`
+  regressions run and the Windows-only tests skip.

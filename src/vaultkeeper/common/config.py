@@ -142,7 +142,7 @@ def select_config_path(explicit: str | os.PathLike[str] | None = None) -> tuple[
 
 
 def _resolve_selected(value: str, base_dir: Path, source: str) -> Path:
-    problem = _path_string_problem(value)
+    problem = path_string_problem(value)
     if problem:
         raise ConfigError(f"config path '{_printable(value)}' (from {source}) {problem}")
     path = Path(value)
@@ -232,7 +232,7 @@ def _read_yaml(config_path: Path, source: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------------------------
 
 
-def _path_string_problem(value: str) -> str | None:
+def path_string_problem(value: str) -> str | None:
     """Problems detectable from the string alone, before touching the filesystem."""
     if "\0" in value:
         return "contains a NUL character"
@@ -250,7 +250,7 @@ def _resolve_yaml_path(label: str, value: Any, base_dir: Path, errors: list[str]
     if not isinstance(value, str) or not value.strip():
         errors.append(f"{label}: must be a non-empty string")
         return None
-    problem = _path_string_problem(value)
+    problem = path_string_problem(value)
     if problem:
         errors.append(f"{label}: '{_printable(value)}' {problem}")
         return None

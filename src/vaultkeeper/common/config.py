@@ -11,6 +11,9 @@ so the result never depends on where a process was started from.
 The loader only reads. It never creates sandbox/, data/ or anything else, and it does not require
 those folders to exist yet (a fresh checkout must load fine). Checking that roots exist is the job
 of the component that uses them (PathGuard, step 4).
+
+Every failure, whether a bad file, bad YAML or a bad value, surfaces as ConfigError, never as a
+raw ValueError/OverflowError/OSError.
 """
 
 from __future__ import annotations
@@ -33,6 +36,13 @@ DEFAULT_CONFIG_RELATIVE = Path("config") / "config.yaml"
 _TOP_LEVEL_KEYS = {"allowed_roots", "db_path", "trash_dir_name", "limits", "agent", "llm"}
 # Settings that may be 0. Every other integer setting must be >= 1.
 _ZERO_ALLOWED = {"max_retries"}
+
+# Characters Windows forbids in file/folder names, plus device names it reserves (also with any
+# extension, e.g. "CON.txt"). Applied on every OS so a config is portable.
+_INVALID_NAME_CHARS = set('<>:"/\\|?*')
+_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {
+    f"{prefix}{suffix}" for prefix in ("COM", "LPT") for suffix in "123456789¹²³"
+}
 
 
 class ConfigError(Exception):
@@ -76,26 +86,72 @@ class Config:
 
 
 # ---------------------------------------------------------------------------------------------
+# YAML parsing that rejects duplicate keys
+# ---------------------------------------------------------------------------------------------
+
+
+class _DuplicateKeyError(yaml.constructor.ConstructorError):
+    pass
+
+
+class _StrictLoader(yaml.SafeLoader):
+    """SafeLoader that refuses duplicate mapping keys (plain PyYAML silently keeps the last one)."""
+
+
+def _construct_unique_mapping(loader: _StrictLoader, node: yaml.MappingNode, deep: bool = False) -> dict:
+    seen: set[Any] = set()
+    for key_node, _value_node in node.value:
+        if key_node.tag == "tag:yaml.org,2002:merge":  # "<<" merge keys may legitimately repeat keys
+            continue
+        key = loader.construct_object(key_node, deep=deep)
+        try:
+            duplicate = key in seen
+        except TypeError:  # unhashable key: let construct_mapping raise its usual error
+            continue
+        if duplicate:
+            raise _DuplicateKeyError(
+                "while constructing a mapping", node.start_mark, f"found duplicate key {key!r}", key_node.start_mark
+            )
+        seen.add(key)
+    return loader.construct_mapping(node, deep=deep)
+
+
+_StrictLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_unique_mapping)
+
+
+# ---------------------------------------------------------------------------------------------
 # Choosing the file
 # ---------------------------------------------------------------------------------------------
 
 
 def select_config_path(explicit: str | os.PathLike[str] | None = None) -> tuple[Path, str]:
     """Return (absolute config path, human-readable description of where it came from)."""
-    if explicit is not None and str(explicit) != "":
-        path = Path(explicit)
-        if not path.is_absolute():
-            path = Path.cwd() / path
-        return path.resolve(), "explicit path"
+    if explicit is not None:
+        # os.fspath honors any os.PathLike (str() would give an object repr for non-Path types);
+        # fsdecode turns a bytes path into str.
+        value = os.fsdecode(os.fspath(explicit))
+        if value != "":
+            return _resolve_selected(value, Path.cwd(), "explicit path"), "explicit path"
 
     from_env = os.environ.get(ENV_VAR, "").strip()
     if from_env:  # an empty variable counts as unset
-        path = Path(from_env)
-        if not path.is_absolute():
-            path = PROJECT_ROOT / path
-        return path.resolve(), f"{ENV_VAR} environment variable"
+        source = f"{ENV_VAR} environment variable"
+        return _resolve_selected(from_env, PROJECT_ROOT, source), source
 
     return (PROJECT_ROOT / DEFAULT_CONFIG_RELATIVE).resolve(), "default location"
+
+
+def _resolve_selected(value: str, base_dir: Path, source: str) -> Path:
+    problem = _path_string_problem(value)
+    if problem:
+        raise ConfigError(f"config path '{_printable(value)}' (from {source}) {problem}")
+    path = Path(value)
+    if not path.is_absolute():
+        path = base_dir / path
+    try:
+        return path.resolve()
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"config path '{_printable(value)}' (from {source}) is not a valid path: {exc}") from exc
 
 
 # ---------------------------------------------------------------------------------------------
@@ -139,9 +195,13 @@ def load_config(path: str | os.PathLike[str] | None = None) -> Config:
 
 def _read_yaml(config_path: Path, source: str) -> dict[str, Any]:
     where = f"{config_path} (from {source})"
-    if not config_path.exists():
+    try:
+        exists, is_file = config_path.exists(), config_path.is_file()
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"cannot access config file {where}: {exc}") from exc
+    if not exists:
         raise ConfigError(f"config file not found: {where}")
-    if not config_path.is_file():
+    if not is_file:
         raise ConfigError(f"config path is not a file: {where}")
     try:
         text = config_path.read_text(encoding="utf-8")
@@ -151,9 +211,14 @@ def _read_yaml(config_path: Path, source: str) -> dict[str, Any]:
         raise ConfigError(f"cannot read config file {where}: {exc}") from exc
 
     try:
-        data = yaml.safe_load(text)
+        data = yaml.load(text, Loader=_StrictLoader)  # noqa: S506 - _StrictLoader is a SafeLoader
+    except _DuplicateKeyError as exc:
+        raise ConfigError(f"duplicate key in {where}:\n{exc}") from exc
     except yaml.YAMLError as exc:
         raise ConfigError(f"malformed YAML in {where}:\n{exc}") from exc
+    except ValueError as exc:
+        # e.g. an integer with more than 4300 digits: int() refuses it while PyYAML constructs it.
+        raise ConfigError(f"malformed YAML in {where}: a value could not be converted: {exc}") from exc
 
     if data is None:
         raise ConfigError(f"config file is empty: {where}")
@@ -167,20 +232,36 @@ def _read_yaml(config_path: Path, source: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------------------------
 
 
-def _resolve_config_path(value: str, base_dir: Path) -> Path:
-    """Resolve a path written in the YAML. resolve(strict=False) follows existing symlinks and
-    junctions but does not require the path to exist."""
-    path = Path(value)
-    if not path.is_absolute():
-        path = base_dir / path
-    return path.resolve()
-
-
-def _is_drive_or_root_relative(value: str) -> bool:
+def _path_string_problem(value: str) -> str | None:
+    """Problems detectable from the string alone, before touching the filesystem."""
+    if "\0" in value:
+        return "contains a NUL character"
     # On Windows, "C:foo" (drive-relative) and "\foo" (root-relative) are NOT absolute, yet
     # joining them to a base silently jumps to another drive or the drive root.
     path = Path(value)
-    return not path.is_absolute() and bool(path.drive or path.root)
+    if not path.is_absolute() and (path.drive or path.root):
+        return "is drive- or root-relative; use an absolute path or a plain relative path"
+    return None
+
+
+def _resolve_yaml_path(label: str, value: Any, base_dir: Path, errors: list[str]) -> Path | None:
+    """Validate and resolve a path written in the YAML. resolve(strict=False) follows existing
+    symlinks and junctions but does not require the path to exist."""
+    if not isinstance(value, str) or not value.strip():
+        errors.append(f"{label}: must be a non-empty string")
+        return None
+    problem = _path_string_problem(value)
+    if problem:
+        errors.append(f"{label}: '{_printable(value)}' {problem}")
+        return None
+    path = Path(value)
+    if not path.is_absolute():
+        path = base_dir / path
+    try:
+        return path.resolve()
+    except (OSError, ValueError) as exc:
+        errors.append(f"{label}: '{_printable(value)}' is not a valid path: {exc}")
+        return None
 
 
 def _key(path: Path) -> str:
@@ -212,13 +293,9 @@ def _parse_roots(value: Any, base_dir: Path, errors: list[str]) -> list[Path]:
     home = Path.home().resolve()
     for i, item in enumerate(value):
         label = f"allowed_roots[{i}]"
-        if not isinstance(item, str) or not item.strip():
-            errors.append(f"{label}: must be a non-empty string")
+        root = _resolve_yaml_path(label, item, base_dir, errors)
+        if root is None:
             continue
-        if _is_drive_or_root_relative(item):
-            errors.append(f"{label}: '{item}' is drive- or root-relative; use an absolute path or one relative to the config file")
-            continue
-        root = _resolve_config_path(item, base_dir)
         if root == Path(root.anchor):
             errors.append(f"{label}: '{root}' is a filesystem/drive root; choose a specific folder")
             continue
@@ -238,14 +315,15 @@ def _parse_db_path(value: Any, base_dir: Path, roots: list[Path], errors: list[s
     if value is None:
         errors.append("db_path: required")
         return None
-    if not isinstance(value, str) or not value.strip():
-        errors.append("db_path: must be a non-empty string")
+    db_path = _resolve_yaml_path("db_path", value, base_dir, errors)
+    if db_path is None:
         return None
-    if _is_drive_or_root_relative(value):
-        errors.append(f"db_path: '{value}' is drive- or root-relative; use an absolute path or one relative to the config file")
+    try:
+        is_dir = db_path.is_dir()
+    except (OSError, ValueError) as exc:
+        errors.append(f"db_path: '{db_path}' cannot be checked: {exc}")
         return None
-    db_path = _resolve_config_path(value, base_dir)
-    if db_path.is_dir():
+    if is_dir:
         errors.append(f"db_path: '{db_path}' is a directory; it must be a file path")
     for root in roots:
         if is_within(db_path, root):
@@ -256,22 +334,32 @@ def _parse_db_path(value: Any, base_dir: Path, roots: list[Path], errors: list[s
     return db_path
 
 
+def folder_name_problem(name: str) -> str | None:
+    """Why `name` is not a safe single folder name on Windows (and therefore everywhere), or None."""
+    if name == "":
+        return "must not be empty"
+    if name in {".", ".."}:
+        return "must not be '.' or '..'"
+    if any(c in _INVALID_NAME_CHARS or ord(c) < 32 for c in name):
+        return 'must not contain slashes, < > : " | ? * or control characters'
+    if name != name.strip():
+        return "must not start or end with spaces"
+    if name.endswith("."):
+        return "must not end with a dot (Windows strips it, which aliases another name)"
+    stem = name.split(".", 1)[0].rstrip(" ").upper()
+    if stem in _RESERVED_NAMES:
+        return f"uses the reserved Windows device name '{stem}'"
+    return None
+
+
 def _parse_trash_dir_name(value: Any, errors: list[str]) -> str:
     default = Config.trash_dir_name
     if not isinstance(value, str) or not value.strip():
         errors.append("trash_dir_name: must be a non-empty string")
         return default
-    bad = (
-        value in {".", ".."}
-        or any(sep in value for sep in ("/", "\\", ":", "\0"))
-        or value != value.strip()
-        or value.endswith(".")
-    )
-    if bad:
-        errors.append(
-            f"trash_dir_name: '{value}' must be a single folder name (no slashes, colons, "
-            "'.', '..', or leading/trailing spaces or a trailing dot)"
-        )
+    problem = folder_name_problem(value)
+    if problem:
+        errors.append(f"trash_dir_name: '{_printable(value)}' must be a single folder name; it {problem}")
         return default
     return value
 
@@ -281,10 +369,27 @@ def _parse_trash_dir_name(value: Any, errors: list[str]) -> str:
 # ---------------------------------------------------------------------------------------------
 
 
+def _printable(value: Any) -> str:
+    """Short, safe text for error messages (no NULs, no 4000-digit numbers)."""
+    if isinstance(value, int) and not isinstance(value, bool) and abs(value) >= 10**15:
+        # Never decimal-stringify a huge int: str() raises ValueError past 4300 digits, and a hex
+        # YAML literal can produce such an int. Estimate the size from the bit length instead.
+        digits = int(abs(value).bit_length() * math.log10(2)) + 1
+        return f"{'a negative' if value < 0 else 'an'} integer of about {digits} digits"
+    text = value if isinstance(value, str) else repr(value)
+    text = text.replace("\0", "\\0")
+    return text if len(text) <= 80 else text[:77] + "..."
+
+
 def _parse_section(raw: dict[str, Any], name: str, cls: type, errors: list[str]) -> Any:
-    """Build a settings dataclass from raw[name]. Omitted keys keep their defaults."""
-    section = raw.get(name)
+    """Build a settings dataclass from raw[name]. An omitted section uses the defaults; an
+    explicit `null` (including an empty `limits:` line) is an error, because it is almost always
+    a section whose settings were deleted or mis-indented."""
+    if name not in raw:
+        return cls()
+    section = raw[name]
     if section is None:
+        errors.append(f"{name}: must be a mapping of settings, got null (remove the line to use the defaults)")
         return cls()
     if not isinstance(section, dict):
         errors.append(f"{name}: must be a mapping of settings")
@@ -300,35 +405,51 @@ def _parse_section(raw: dict[str, Any], name: str, cls: type, errors: list[str])
             continue
         label = f"{name}.{key}"
         value = section[key]
-        minimum = 0 if key in _ZERO_ALLOWED else 1
         if isinstance(f.default, float):
-            # YAML reads "20" as int; accept ints for float settings. bool is an int subclass, so reject it.
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-                errors.append(f"{label}: must be a number, got {value!r}")
-            elif value <= 0:
-                errors.append(f"{label}: must be greater than 0, got {value!r}")
-            else:
-                values[key] = float(value)
+            number = _parse_positive_float(label, value, errors)
+            if number is not None:
+                values[key] = number
         else:
+            minimum = 0 if key in _ZERO_ALLOWED else 1
             if isinstance(value, bool) or not isinstance(value, int):
-                errors.append(f"{label}: must be a whole number, got {value!r}")
+                errors.append(f"{label}: must be a whole number, got {_printable(value)}")
             elif value < minimum:
-                errors.append(f"{label}: must be at least {minimum}, got {value!r}")
+                errors.append(f"{label}: must be at least {minimum}, got {_printable(value)}")
             else:
                 values[key] = value
     return cls(**values)
 
 
+def _parse_positive_float(label: str, value: Any, errors: list[str]) -> float | None:
+    # YAML reads "20" as int; accept ints for float settings. bool is an int subclass, so reject it.
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        errors.append(f"{label}: must be a number, got {_printable(value)}")
+        return None
+    try:
+        number = float(value)
+    except OverflowError:  # an int too large for a float, e.g. 10**400
+        errors.append(f"{label}: is too large, got {_printable(value)}")
+        return None
+    if not math.isfinite(number):
+        errors.append(f"{label}: must be a number, got {_printable(value)}")
+        return None
+    if number <= 0:
+        errors.append(f"{label}: must be greater than 0, got {_printable(value)}")
+        return None
+    return number
+
+
 def _check_relationships(limits: Limits, llm: LLMSettings, errors: list[str]) -> None:
+    # _printable: these ints have no upper bound, so never format them with plain f-strings.
     if limits.read_default_chars > limits.read_max_chars:
         errors.append(
-            f"limits.read_default_chars ({limits.read_default_chars}) must be <= "
-            f"limits.read_max_chars ({limits.read_max_chars})"
+            f"limits.read_default_chars ({_printable(limits.read_default_chars)}) must be <= "
+            f"limits.read_max_chars ({_printable(limits.read_max_chars)})"
         )
     if limits.max_search_results > limits.max_search_scanned:
         errors.append(
-            f"limits.max_search_results ({limits.max_search_results}) must be <= "
-            f"limits.max_search_scanned ({limits.max_search_scanned})"
+            f"limits.max_search_results ({_printable(limits.max_search_results)}) must be <= "
+            f"limits.max_search_scanned ({_printable(limits.max_search_scanned)})"
         )
     if llm.backoff_base_seconds > llm.backoff_max_seconds:
         errors.append(

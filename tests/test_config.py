@@ -407,3 +407,170 @@ def test_all_problems_are_reported_together(project: Path):
 def test_non_string_yaml_keys_are_reported_not_crashing(project: Path):
     message = error_of(write_config(project, MINIMAL + "1: x\nlimits:\n  2: y\n"))
     assert "1: unknown setting" in message and "limits.2: unknown setting" in message
+
+
+# --- regression tests: step 3 correction pass ------------------------------------------------
+# 1. Invalid paths and oversized values must surface as ConfigError, never ValueError/OverflowError.
+
+
+@pytest.mark.parametrize(
+    "text, label",
+    [
+        # The YAML text contains the two characters backslash + zero; PyYAML decodes "\0" in a
+        # double-quoted scalar into a NUL, which reaches field-level validation.
+        ('allowed_roots:\n  - ../sandbox\ndb_path: "../data/v\\0k.db"\n', "db_path"),
+        ('allowed_roots:\n  - "../sand\\0box"\ndb_path: ../data/vk.db\n', "allowed_roots[0]"),
+    ],
+)
+def test_nul_in_yaml_path_is_a_config_error(project: Path, text: str, label: str):
+    message = error_of(write_config(project, text))
+    assert label in message and "NUL" in message
+
+
+def test_literal_nul_byte_in_yaml_file_is_malformed_yaml(project: Path):
+    # A raw zero byte in the stream is rejected by PyYAML's reader before any field is validated.
+    text = 'allowed_roots:\n  - ../sandbox\ndb_path: "../data/v\0k.db"\n'
+    assert "malformed YAML" in error_of(write_config(project, text))
+
+
+def test_nul_in_explicit_config_path_is_a_config_error(project: Path):
+    with pytest.raises(ConfigError, match="NUL"):
+        load_config(str(project / "config" / "con\0fig.yaml"))
+
+
+def test_int_too_large_for_float_is_a_config_error(project: Path):
+    huge = "1" + "0" * 400  # 10**400: float() raises OverflowError
+    message = error_of(write_config(project, MINIMAL + f"llm:\n  request_timeout_seconds: {huge}\n"))
+    assert "llm.request_timeout_seconds" in message and "too large" in message
+    assert huge not in message  # the 401-digit number is abbreviated, not dumped
+
+
+def test_huge_hex_integer_for_float_setting_is_a_config_error(project: Path):
+    # Hex ints bypass Python's 4300-digit int() limit while parsing, but converting the result to
+    # decimal for a message would raise ValueError. The diagnostic must not stringify it.
+    huge_hex = "0x" + "f" * 4000
+    message = error_of(write_config(project, MINIMAL + f"llm:\n  request_timeout_seconds: {huge_hex}\n"))
+    assert "llm.request_timeout_seconds" in message and "too large" in message
+    assert len(message) < 1000
+
+
+def test_huge_hex_integer_in_relationship_check_is_a_config_error(project: Path):
+    huge_hex = "0x" + "f" * 4000  # > read_max_chars, so the relationship check reports it
+    message = error_of(write_config(project, MINIMAL + f"limits:\n  read_default_chars: {huge_hex}\n"))
+    assert "limits.read_default_chars" in message and "must be <=" in message
+    assert len(message) < 1000
+
+
+def test_large_integer_settings_have_no_blanket_cap(project: Path):
+    text = MINIMAL + f"limits:\n  max_search_scanned: {10**30}\n"
+    assert load_config(write_config(project, text)).limits.max_search_scanned == 10**30
+
+
+def test_pathlike_explicit_path_selects_that_file(project: Path):
+    path = write_config(project, MINIMAL, "pathlike.yaml")
+
+    class ConfigLocation:  # an os.PathLike that is NOT a pathlib.Path
+        def __fspath__(self) -> str:
+            return str(path)
+
+    config = load_config(ConfigLocation())
+    assert config.config_path == path.resolve()
+    assert config.allowed_roots == ((project / "sandbox").resolve(),)
+
+
+def test_integer_beyond_python_digit_limit_is_a_config_error(project: Path):
+    # PyYAML calls int() while parsing; Python refuses > 4300-digit strings with ValueError.
+    text = MINIMAL + "limits:\n  max_list_entries: " + "9" * 5000 + "\n"
+    assert "malformed YAML" in error_of(write_config(project, text))
+
+
+# 2. Windows path validation for the config file itself, and for trash folder names.
+
+
+@windows_only
+@pytest.mark.parametrize("value", ["C:config.yaml", r"\config.yaml"])
+def test_drive_or_root_relative_explicit_config_path_is_rejected(value: str):
+    with pytest.raises(ConfigError, match="explicit path") as info:
+        select_config_path(value)
+    assert "drive- or root-relative" in str(info.value)
+
+
+@windows_only
+@pytest.mark.parametrize("value", ["C:config.yaml", r"\config.yaml"])
+def test_drive_or_root_relative_env_config_path_is_rejected(monkeypatch: pytest.MonkeyPatch, value: str):
+    monkeypatch.setenv(cfg.ENV_VAR, value)
+    with pytest.raises(ConfigError, match=cfg.ENV_VAR) as info:
+        load_config()
+    assert "drive- or root-relative" in str(info.value)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "trash?", "tr*sh", "a<b", "a>b", "'a\"b'", "a|b", '"tab\there"',
+        "CON", "con", "Con.trash", "PRN", "AUX", "NUL", "nul.txt", "COM1", "com9", "LPT1", "LPT9", "COM¹", "'CON .x'",
+    ],
+)
+def test_invalid_or_reserved_windows_trash_names_are_rejected(project: Path, name: str):
+    message = error_of(write_config(project, MINIMAL + f"trash_dir_name: {name}\n"))
+    assert "trash_dir_name" in message and "single folder name" in message
+
+
+@pytest.mark.parametrize("name", ["CONIN$", "conout$", "CONIN$.txt", "CONOUT$.log"])
+def test_console_device_trash_names_are_rejected(project: Path, name: str):
+    message = error_of(write_config(project, MINIMAL + f"trash_dir_name: '{name}'\n"))
+    assert "trash_dir_name" in message and "reserved Windows device name" in message
+
+
+@pytest.mark.parametrize("name", ["", "CONIN$", "CONOUT$", "conin$", "CONOUT$.txt", "CON", "nul.txt", "a/b", "."])
+def test_folder_name_problem_rejects_unsafe_names(name: str):
+    # PathGuard (step 4) reuses this directly, so it must be complete on its own.
+    assert cfg.folder_name_problem(name) is not None
+
+
+def test_folder_name_problem_reports_empty_name():
+    assert "empty" in cfg.folder_name_problem("")
+
+
+@pytest.mark.parametrize("name", ["trash", ".vaultkeeper_trash", "CONSOLE", "CONIN", "conin$x", "com10", "Report.pdf"])
+def test_folder_name_problem_accepts_ordinary_names(name: str):
+    assert cfg.folder_name_problem(name) is None
+
+
+@pytest.mark.parametrize("name", ["trash", ".vk-trash", "my trash", "CONSOLE", "com10", "LPT0", "nullish"])
+def test_ordinary_trash_names_are_accepted(project: Path, name: str):
+    assert load_config(write_config(project, MINIMAL + f"trash_dir_name: '{name}'\n")).trash_dir_name == name
+
+
+# 3. Duplicate keys and explicit null sections.
+
+
+def test_duplicate_top_level_key_is_rejected(project: Path):
+    text = MINIMAL + "db_path: ../other/vk.db\n"
+    message = error_of(write_config(project, text))
+    assert "duplicate key" in message and "'db_path'" in message
+
+
+def test_duplicate_section_is_rejected(project: Path):
+    text = MINIMAL + "limits:\n  max_ops_per_batch: 5\nlimits:\n  max_ops_per_batch: 6\n"
+    message = error_of(write_config(project, text))
+    assert "duplicate key" in message and "'limits'" in message
+
+
+@pytest.mark.parametrize("section, key", [("limits", "max_list_entries"), ("agent", "max_tool_rounds"), ("llm", "max_retries")])
+def test_duplicate_key_inside_section_is_rejected(project: Path, section: str, key: str):
+    text = MINIMAL + f"{section}:\n  {key}: 5\n  {key}: 6\n"
+    message = error_of(write_config(project, text))
+    assert "duplicate key" in message and f"'{key}'" in message
+
+
+@pytest.mark.parametrize("section", ["limits", "agent", "llm"])
+@pytest.mark.parametrize("form", ["{s}: null\n", "{s}: ~\n", "{s}:\n"])
+def test_explicit_null_section_is_rejected(project: Path, section: str, form: str):
+    message = error_of(write_config(project, MINIMAL + form.format(s=section)))
+    assert f"{section}: must be a mapping" in message and "null" in message
+
+
+def test_omitted_sections_still_use_defaults(project: Path):
+    config = load_config(write_config(project, MINIMAL))
+    assert (config.limits, config.agent, config.llm) == (Limits(), AgentSettings(), LLMSettings())

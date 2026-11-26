@@ -459,3 +459,152 @@ Newest phase at the bottom.
   exits. It runs wherever the SDK and the console script are installed (the Windows venv). In the WSL
   runner the whole MCP module skips, because that environment has no MCP SDK (the Windows venv's copy
   depends on compiled Windows binaries).
+
+### D13. Transaction log (`src/vaultkeeper/fileops/txlog.py`)
+- **Standard-library `sqlite3` only**, one file at `config.db_path`.
+- **Explicit initialization.** Importing the module, building `ReadOnlyOps`, or building or launching
+  the read-only MCP server creates no file (tested). A database and its parent folder come into existence only through
+  `TransactionLog.open(path)` or `TransactionLog.from_config(config)`, and `open(..., create=False)`
+  refuses a missing file (`DB_NOT_FOUND`). `from_config` re-checks D5 at open time: `db_path` and
+  every root are resolved through links *now*, and a log that resolves inside a root is refused
+  (`DB_INSIDE_ROOT`), even if, say, `data/` became a junction into the sandbox after the config was
+  loaded (tested).
+- **Schema v1** (`PRAGMA user_version = 1`). A file with another version, a foreign SQLite database, or a
+  non-database file is refused instead of being guessed at.
+
+  ```sql
+  batches(
+    batch_id TEXT PRIMARY KEY,          -- "YYYYMMDD-HHMMSS-xxxx" (UTC time + 4 random hex)
+    state TEXT NOT NULL CHECK (state IN (<batch states>)),
+    created_at, expires_at TEXT NOT NULL,          -- UTC ISO 8601, microseconds, fixed width
+    executed_at, finished_at, undone_at TEXT,      -- set by the matching transitions
+    op_count INTEGER NOT NULL CHECK (op_count >= 1),
+    summary TEXT NOT NULL,                         -- e.g. "2 mkdir, 14 move, 1 trash"
+    error TEXT)                                    -- why it failed / went stale
+  operations(
+    op_id TEXT PRIMARY KEY,             -- "<batch_id>#<seq>"
+    batch_id TEXT NOT NULL REFERENCES batches(batch_id),
+    seq INTEGER NOT NULL CHECK (seq >= 1), UNIQUE (batch_id, seq),   -- explicit execution order
+    op TEXT NOT NULL CHECK (op IN ('mkdir','move','rename','trash')),
+    src TEXT,                           -- NULL exactly for mkdir (CHECK)
+    dst TEXT NOT NULL,                  -- the PLANNED final target (planned trash path for trash)
+    actual_dst TEXT,                    -- where the entry REALLY ended up (set by the executor)
+    src_fp TEXT, result_fp TEXT,        -- JSON fingerprints: at propose time / after execution
+    status TEXT NOT NULL CHECK (status IN (<operation statuses>)),
+    error TEXT,                         -- why execution or rollback failed
+    undo_error TEXT,                    -- why the last undo attempt skipped it
+    executed_at, undone_at TEXT)
+  ```
+
+  Settings: WAL journal (persisted in the file), `foreign_keys = ON`, `synchronous = FULL` (a commit is
+  on disk when it returns), `busy_timeout = 5000`.
+- **Open sequence: validate first, then change persistent settings.**
+  1. Only **connection-local** pragmas (`foreign_keys`, `busy_timeout`); they change nothing in the file.
+  2. Under the **write lock** (`BEGIN IMMEDIATE`): read `user_version` and the file's **user schema
+     objects** (every `sqlite_master` row except SQLite's internal `sqlite_*` ones: tables, views,
+     indexes, triggers), then decide:
+     - version 0 **and no user schema objects at all** means create the schema and set version 1. A
+       version-0 file with *anything* in it, even a single view, is not empty and is refused;
+     - version 1 is accepted **only if its objects match exactly**. "Exactly" means the set of
+       `(type, name, sql)` rows a genuine log has, computed once by running the same CREATE statements
+       in a throwaway in-memory database. The version number alone proves nothing, so an unrelated
+       database that happens to say `user_version = 1`, or a real log with an extra or missing object,
+       is refused;
+     - anything else is refused with `DB_SCHEMA_UNSUPPORTED`, and the transaction is rolled back.
+  3. **Only for an accepted file**, switch to WAL. `journal_mode` is stored in the database file, so a
+     database we refuse keeps its journal mode, user_version and every schema object exactly (tested
+     for an unrelated version-1 database, a view-only version-0 database and a foreign table, with no
+     `-wal` file appearing).
+     - **Bounded retry under contention.** Changing the journal mode needs the database to itself. If
+       another connection is inside a transaction (typically another process opening the same fresh
+       log), SQLite either raises "database is locked" or simply returns the *old* mode. Both count as
+       "try again shortly": up to `WAL_ATTEMPTS = 12` tries with exponential backoff from 0.02 s,
+       capped at 1 s (about 7 s in total), then `DB_ERROR`. Any other error (e.g. disk I/O) is not
+       retried. Both rules are tested.
+     - A deterministic regression forces the exact interleaving: A commits the schema and pauses before
+       WAL; B takes the write lock for its own schema transaction; A's WAL attempt hits the lock and
+       backs off (its injected `sleep` is the synchronization point); B commits; A retries and
+       succeeds; B then enables WAL too. Both opens succeed and report `journal_mode == "wal"`, and the
+       test asserts the retry path really ran. `open()` takes `sleep` and `busy_timeout_ms` for this.
+
+  Deciding in step 2 *under the lock* is what makes **concurrent first opens** safe. If two callers
+  open a fresh file at the same moment, the second waits for the first's transaction, then reads
+  version 1 and accepts the schema the first created. Reading the version before taking the lock let
+  the second caller see "version 0 but tables exist" and reject a perfectly good log. A deterministic
+  regression holds both callers at their first `BEGIN IMMEDIATE` with a barrier until both have
+  arrived.
+- **Batch states** and allowed transitions (`BATCH_TRANSITIONS`; anything else is
+  `INVALID_TRANSITION`):
+
+  | From | To | Who / when |
+  |---|---|---|
+  | (new) | `proposed` | `create_batch` (step 8) |
+  | `proposed` | `executing` / `expired` / `stale` | executor start; TTL passed; files changed since the proposal (step 9) |
+  | `executing` | `done` / `rolled_back` / `failed` | all ops done; an op failed and every completed op was reversed; an op failed and rollback was incomplete (manual attention) |
+  | `done`, `partially_undone` | `undoing` | an undo starts (step 10; a partial undo may be retried) |
+  | `undoing` | `undone` / `partially_undone` | every op reversed; some skipped |
+
+  `rolled_back`, `failed`, `undone`, `expired` and `stale` are terminal.
+- **Operation statuses** (`OPERATION_TRANSITIONS`) and how the executor will use them:
+  - `pending` → `in_progress`: written and **committed before** the filesystem call (write-ahead), so
+    a crash leaves evidence of the op that was underway.
+  - `in_progress` → `done` (records `actual_dst` and `result_fp`) or `failed` (records `error`).
+  - `in_progress` → `pending`: crash recovery found the change never happened.
+  - `done` → `rolled_back` / `rollback_failed`: automatic rollback after a later op failed.
+  - `done` → `undone`: undo. An op undo had to *skip* stays `done` with `undo_error` set
+    (`record_undo_skip`), so a later undo can retry it.
+  - **Undo reverses `done` ops in descending `seq`**, moving each entry from `actual_dst` (falling back
+    to `dst`) back to `src`. That is why `actual_dst` exists: for trash the executor may pick the
+    final trash path at execution time, and undo must restore from where the file really went.
+- **Transaction boundaries.** Connections use `isolation_level=None`, so there are no implicit
+  transactions, and every write is one explicit `BEGIN IMMEDIATE … COMMIT`. **`COMMIT` is inside the
+  error handling**: if the block *or the commit itself* raises and the connection still reports
+  `in_transaction`, it is rolled back. A failed `COMMIT` (e.g. `SQLITE_BUSY`) can leave the transaction
+  open; without this, the next `BEGIN` on that connection would fail with "cannot start a transaction
+  within a transaction". Tested by failing `COMMIT` for a batch insert and for a state change: nothing is
+  stored, the transaction is closed, and the *same* connection then writes successfully.
+  - **Reads that span tables are one snapshot.** `get_batch` reads the batch row and its operation rows
+    inside a single `BEGIN DEFERRED … COMMIT` read transaction. In WAL mode that is one consistent
+    snapshot, so a reader never pairs a batch's old state with operations from a newer commit. Tested by
+    committing a state change from a second connection *between* the two `SELECT`s: the reader sees the
+    batch and all operations as they were. The redundant pre-lookup is gone; a missing batch is simply
+    `None` from the same snapshot. (`list_history` is a single statement, already atomic.)
+  - `create_batch` inserts the batch row **and all its operations** in one transaction (all or
+    nothing; tested by making the 2nd insert violate a CHECK, which leaves zero rows).
+  - Each `set_batch_state` / `set_operation_status` / `record_undo_skip` is its own transaction
+    (tested by failing a state update after its `UPDATE` ran: the state is unchanged).
+  - `BEGIN IMMEDIATE` takes the write lock up front, so two processes cannot both read and then write the
+    same row. State changes are **compare-and-set** (`UPDATE … WHERE state IN (expected)`, success if
+    `rowcount == 1`), so of two connections trying `proposed → executing`, exactly one wins (tested).
+  - The log's consistency is SQLite's job; **reversing filesystem changes is the executor's** (steps
+    9–10). The log only records them.
+- **Public API**
+
+  | Call | Purpose |
+  |---|---|
+  | `TransactionLog.open(path, *, create=True)` / `.from_config(config)` | explicit open/create; context manager; `close()` |
+  | `create_batch(ops: Sequence[NewOperation], *, expires_at, summary) -> BatchRecord` | store a `proposed` batch, ops `pending`, `seq` 1..n in the given order |
+  | `set_batch_state(batch_id, expected, new, *, error=None) -> bool` | CAS a batch transition; stamps `executed_at` / `finished_at` / `undone_at` |
+  | `set_operation_status(op_id, expected, new, *, actual_dst=None, result_fp=None, error=None) -> bool` | CAS an op transition and record what happened |
+  | `record_undo_skip(op_id, reason)` | note why undo left a `done` op in place |
+  | `get_batch(batch_id) -> BatchRecord \| None` | batch plus operations ordered by `seq` |
+  | `list_history(limit=10) -> list[BatchSummary]` | newest first, without operations; `limit >= 1`, capped at 1000 |
+
+  Records are frozen dataclasses (`BatchSummary`, `BatchRecord`, `OperationRecord`, input
+  `NewOperation`); fingerprints go in and out as dicts (JSON in the DB, `allow_nan=False`). Every value
+  is bound as an SQL parameter (a test stores `'); DROP TABLE batches; --` verbatim). Errors are
+  `VaultError` codes: `DB_NOT_FOUND`, `DB_INSIDE_ROOT`, `DB_SCHEMA_UNSUPPORTED`, `DB_ERROR`,
+  `BATCH_NOT_FOUND`, `OPERATION_NOT_FOUND`, `INVALID_TRANSITION`, `INVALID_ARGUMENT`.
+- **Deterministic ordering.** Operations come back by `seq`. History orders by `created_at DESC`, then
+  **insertion order** (`rowid DESC`), so two batches created in the same microsecond are ordered by
+  when they were written, not by their random id suffix (tested). Timestamps are fixed-width UTC ISO
+  strings, so text order is time order. Batch ids use UTC, so they never go backwards at a DST change.
+- **Ids.** `batch_id = <UTC YYYYMMDD-HHMMSS>-<secrets.token_hex(2)>`: sortable and short enough to type
+  in `/undo`. A collision (same second, same suffix) rolls back that attempt and retries with a new
+  suffix, up to 5 times, then `DB_ERROR`. `op_id = <batch_id>#<seq>`. Clock and token are injectable for
+  tests.
+- **Threads.** The MCP SDK runs sync tools on worker threads, so the connection uses
+  `check_same_thread=False` and every call holds one lock. Multiple *processes* are coordinated by
+  SQLite's own locking, plus compare-and-set.
+- **Durability across restarts** is tested by reopening in the same process and by reading the log
+  from a separate Python process.

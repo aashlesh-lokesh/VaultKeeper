@@ -36,6 +36,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from vaultkeeper.common.config import Config, folder_name_problem, is_within, path_string_problem
+from vaultkeeper.common.errors import VaultError
 
 # Written by scripts/make_sandbox.py at the sandbox root; --reset refuses to delete a folder without it.
 MARKER_NAME = ".vaultkeeper_sandbox"
@@ -54,14 +55,8 @@ ROOT_UNAVAILABLE = "ROOT_UNAVAILABLE"
 _JUNCTION_TAG = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
 
 
-class PathError(Exception):
+class PathError(VaultError):
     """A path failed validation. `code` is one of the constants above."""
-
-    def __init__(self, code: str, message: str, path: str | None = None):
-        super().__init__(f"{code}: {message}")
-        self.code = code
-        self.message = message
-        self.path = path
 
 
 @dataclass(frozen=True)
@@ -90,14 +85,14 @@ def _key(path: Path) -> str:
     return os.path.normcase(str(path))
 
 
-def _is_link(st: os.stat_result) -> bool:
+def is_link_stat(st: os.stat_result) -> bool:
     """Symlink, or Windows junction (mount-point reparse point)."""
     if stat.S_ISLNK(st.st_mode):
         return True
     return _JUNCTION_TAG is not None and getattr(st, "st_reparse_tag", 0) == _JUNCTION_TAG
 
 
-def _is_ordinary(st: os.stat_result) -> bool:
+def is_ordinary_stat(st: os.stat_result) -> bool:
     """A plain file or folder: not a link, device, FIFO, socket, or any other reparse point
     (e.g. a cloud placeholder), whose behavior we cannot vouch for."""
     if not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
@@ -174,13 +169,13 @@ class PathGuard:
         st = self._lstat(candidate, text)
         if st is None:
             raise PathError(NOT_FOUND, f"'{text}' does not exist", text)
-        if _is_link(st):
+        if is_link_stat(st):
             raise PathError(
                 SYMLINK_NOT_SUPPORTED,
                 f"'{text}' is a symlink or junction; renaming, moving or trashing links is not supported",
                 text,
             )
-        if not _is_ordinary(st):
+        if not is_ordinary_stat(st):
             raise PathError(UNSUPPORTED_ENTRY, f"'{text}' is not an ordinary file or folder", text)
         canonical = self._realpath(candidate, text)  # not a link: this only fixes case / 8.3 spelling
         root = self._require_root(canonical, text)
@@ -209,11 +204,11 @@ class PathGuard:
         if not parent.missing:  # the leaf can only exist if its parent does
             st = self._lstat(candidate, text)
             if st is not None:
-                existing = candidate if _is_link(st) else self._realpath(candidate, text)
+                existing = candidate if is_link_stat(st) else self._realpath(candidate, text)
                 # Check whatever actually sits there too (another case, an 8.3 short name), so no
                 # alternative spelling can reach a protected path.
                 self._reject_protected(existing, self._require_root(existing, text), text)
-                is_dir = not _is_link(st) and stat.S_ISDIR(st.st_mode)
+                is_dir = not is_link_stat(st) and stat.S_ISDIR(st.st_mode)
         return self._safe(candidate, root, exists=existing is not None, is_dir=is_dir, existing=existing)
 
     # -- filesystem inspection (fail closed) ------------------------------------------------------
@@ -287,7 +282,7 @@ class PathGuard:
             st = self._lstat(nxt, text)
             if st is None:
                 pending.append(part)
-            elif _is_link(st):
+            elif is_link_stat(st):
                 current = self._realpath(nxt, text)  # follow NOW, before any later '..'
                 current_is_dir = stat.S_ISDIR(self._stat(current, text).st_mode)
             else:
@@ -350,6 +345,11 @@ class PathGuard:
         if root is None:
             raise PathError(PATH_OUTSIDE_ROOTS, f"'{text}' is outside the allowed folders", text)
         return root
+
+    def in_trash(self, path: Path) -> bool:
+        """True if `path` (canonical) is the trash folder of any root or anything inside it.
+        Directory walks use this to keep protected entries out of their results."""
+        return any(is_within(path, self.trash_dir(root)) for root in self._roots)
 
     def _reject_trash(self, path: Path, root: Path, text: str) -> None:
         if is_within(path, self.trash_dir(root)):

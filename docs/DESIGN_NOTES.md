@@ -272,3 +272,118 @@ Newest phase at the bottom.
   Windows. The 8.3 short-name test skips on volumes where short names are disabled. The suite also runs
   on POSIX (verified under WSL Ubuntu, Python 3.12), where the symlink tests and the POSIX `..`
   regressions run and the Windows-only tests skip.
+
+### D11. Read-only File Ops (`src/vaultkeeper/fileops/readonly.py`)
+- **Shape.** `ReadOnlyOps(config, guard)` has four methods that take raw strings and return plain,
+  JSON-ready dicts, so step 6 only has to register them. Every anticipated failure is a `VaultError`
+  (`common/errors.py`; `PathError` now subclasses it) with a stable code, so step 6 needs one
+  `except VaultError` → `ToolError("<CODE>: <message>")`.
+- **One entry shape everywhere** (list entries, search matches and `get_file_info` are the same dict
+  for the same file, and tests assert that):
+  `{name, path, rel, type: file|dir|link|other, size, modified}`
+  - `path` is absolute with forward slashes. **It is the argument to pass back into a tool**, and it
+    identifies the same object in every allowed root (and survives a JSON round trip).
+  - `rel` is relative to the entry's *containing* root (`.` for the root itself) and is meant for
+    display. Passed back on its own it only round-trips for the **default root**, because tools resolve
+    relative paths against `allowed_roots[0]` (D10). For an entry in any other root, use `path`.
+  - `size` is set only for files (`null` for folders and links).
+  - `modified` is ISO 8601, **local time with UTC offset, whole seconds** (`2024-01-10T09:00:00+05:30`):
+    unambiguous for a machine, readable for the user.
+- **Result shapes**
+  - `list_directory(path="")` → `{path, rel, entries, returned, truncated, limit, skipped}`.
+    Empty `path` means the default root. Folders come first, then names (case-insensitive).
+  - `get_file_info(path)` → the entry dict for what `path` resolves to (links followed; the target
+    must be inside a root, as `resolve_read` enforces).
+  - `search_files(...)` → `{path, rel, query, matches, returned, scanned, complete, stopped_by, limits, skipped}`.
+    `stopped_by` is `null`, `"max_search_results"` or `"max_search_scanned"`, whichever limit was hit
+    first.
+  - `read_text_file(path, max_chars=None)` → `{path, rel, content, chars, truncated, max_chars, size,
+    modified, encoding: "utf-8", replaced_invalid_bytes}`. `max_chars` echoes the limit actually applied.
+  - `skipped` (list, search) counts entries left out on purpose: `protected` (trash), `links` (search
+    does not descend), `other` (devices, FIFOs, unknown reparse points), `unrepresentable` (see below),
+    `vanished`, `inaccessible`, `changed` (a queued folder was replaced before descent).
+- **Traversal policy** (the main safety point of this step):
+  - The requested folder goes through `PathGuard.resolve_read`, and only the returned canonical path is
+    walked. **An approved folder does not vouch for its children**: each child gets its own `lstat`, and
+    anything under a root's trash (`PathGuard.in_trash`) is excluded from listing, matching and descent.
+  - **Links and junctions are never descended.** Their targets may be outside the roots, and refusing to
+    follow them makes link cycles impossible. A `(st_dev, st_ino)` visited set is a second guard against
+    cycles from things like bind mounts. Links are *listed* (`type: "link"`, no size) but *not
+    matched* by search. A search *scope* may itself be a link, because `resolve_read` has already
+    verified its target. Only ordinary folders are descended.
+  - **Failures while walking are deliberate, not fatal.** A child or subfolder that vanishes or cannot
+    be inspected or opened is counted in `skipped.vanished` or `skipped.inaccessible` and the walk
+    continues. Failing to open the *requested* folder itself is `PATH_INACCESSIBLE`.
+  - **Queued folders are revalidated right before descent.** A subfolder is queued together with its
+    `(st_dev, st_ino)`. Just before it is opened, the walk checks that it is still the expected folder:
+    - it goes back through `PathGuard.resolve_read` (inside a root, not in the trash, links resolved)
+      and must resolve to the **same canonical path**, which catches an ancestor that became a link;
+    - its `lstat` must still show an ordinary folder (not a link or file) with the **same identity**,
+      which catches a same-named replacement.
+
+    Failures count as `vanished`, `inaccessible`, `protected` or `changed`, and the subtree is skipped.
+    This narrows the race but does not close it: the folder can still change between this check and
+    the `scandir` that follows (D10's point-in-time limitation).
+  - **Every returned entry round-trips.** Each name discovered while walking must pass the same portable
+    name rules PathGuard applies to typed paths (`folder_name_problem`). Otherwise it is skipped as
+    `unrepresentable` and, for a folder, not descended. Without this, a POSIX file literally named `a\b.txt`
+    would be returned, then read back by the tools as the *different* file `a/b.txt` (PathGuard treats
+    `\` as a separator on POSIX). The same goes for names with `:`, trailing spaces or dots, or reserved
+    device names. A test checks that every listed and searched ordinary entry passed back through
+    `get_file_info` (by `path` and by `rel`) returns the identical entry, and a WSL regression covers
+    `a\b.txt` next to `a/b.txt`.
+  - **Budgets are enforced during traversal.** Every directory entry yielded by `scandir` counts toward
+    `scanned`, matching or not, trash and links included. The walk stops *before* inspecting the entry
+    that would exceed `max_search_scanned`, and opens no further folders, even with zero matches (a test
+    checks that only one `scandir` call happens). Hitting the budget exactly while the tree also ends
+    exactly is `complete: true`.
+  - **Matches are evaluated the moment an entry is scanned**, not after a folder has been read. The
+    first match *beyond* `max_search_results` proves the result set is truncated, so the walk stops
+    right there. With `max_search_results=1` in a folder of matching files, search returns 1 match
+    after scanning exactly 2 entries (tested). Exactly `max_search_results` matches with the walk
+    actually ending is still `complete: true`.
+  - **What `complete: false` proves depends on `stopped_by`:**
+    - `max_search_results`: at least one more match **really exists**; the walk found it before stopping.
+    - `max_search_scanned`: the walk ran out of budget, so whether more matches exist is **unknown**.
+      There may be none.
+  - **Order:** search scans each folder in OS order, descends into subfolders depth-first in
+    alphabetical order, and **sorts the returned matches by `rel` for display**. When truncated, *which*
+    matches were found first depends on OS order; the order they are shown in does not. When
+    `list_directory` truncates, it shows the first `max_list_entries` entries *as the OS returned them*,
+    sorted (folders first, case-insensitive). Reading the whole folder to sort it would defeat the cap, so
+    a truncated page is not "the alphabetically first N" on every filesystem (NTFS happens to return
+    names in order).
+- **Search matching rules** (all given filters must hold):
+  - `query`: case-insensitive (`casefold`) **substring of the name**, not the path; `""` matches every name
+  - `extensions`: a list such as `["pdf", ".JPG", ".tar.gz"]`, normalized to lowercase with a leading
+    dot, matched with `endswith` (so `gz` also matches `.tar.gz`); wildcards are rejected
+  - `modified_after` is **inclusive** (`mtime >= after`), `modified_before` is **exclusive**
+    (`mtime < before`): a half-open window, so `2024-01-01`…`2024-02-01` is exactly January
+  - dates are ISO 8601; a bare date or a time without an offset is **local time**, and `Z` or an explicit
+    offset is honored; `after >= before` is rejected as an empty window
+  - `min_size`/`max_size` are **inclusive** byte bounds, must be ≥ 0, and `min > max` is rejected
+  - extension and size filters match **files only**; `query` and the date filters also match folders
+- **`read_text_file` rules**
+  - Limit: omitted → `read_default_chars`; above `read_max_chars` → clamped (and echoed as
+    `max_chars`); `< 1`, bool or non-int → `INVALID_ARGUMENT`. The agent's 8,000-character model budget
+    is a separate layer (D9, step 13).
+  - **Reads only what it needs:** a window of `max(4×(limit+1)+3, 8192)` bytes. UTF-8 uses at most 4
+    bytes per character (plus a 3-byte BOM), so that window always holds more than `limit`
+    characters whenever more exist. So `truncated` is exact, and a file of **exactly** `limit` characters is
+    *not* truncated (tested at 9,999 / 10,000 / 10,001 ASCII characters, 2,499 / 2,500 / 2,501
+    four-byte emoji, and 299,999 / 300,000 / 300,001 two-byte characters spanning several chunks).
+  - **Huge but valid limits are safe.** The config loader puts no upper cap on integers (D8), so a
+    limit like `10**30` is legal. The window is therefore an unbounded Python int that is **never passed
+    to `read()` and never used to size a buffer**. Bytes are read in chunks of at most 1 MiB until the file
+    ends or the window is full, so memory follows what the file actually contains: a 10**30 limit on
+    a tiny file reads just the tiny file. BOM stripping, invalid-byte replacement and exact truncation
+    work the same way (tested).
+  - Regular files only: a folder or special file is `NOT_A_FILE`.
+  - **Binary:** any NUL byte in what was read (always at least the first 8 KB) is `NOT_TEXT`. That
+    also rejects UTF-16/32, which are out of scope.
+  - **Decoding:** UTF-8 with the BOM stripped. Invalid bytes become U+FFFD and set
+    `replaced_invalid_bytes: true`, so legacy-encoded (e.g. Latin-1) notes stay readable and the caller
+    knows the text is lossy. A multi-byte character cut by the read window is held back, not counted as
+    invalid.
+- **PathGuard additions:** `in_trash(path)`, plus public `is_link_stat` and `is_ordinary_stat`, so walks
+  apply exactly the same link and "ordinary entry" rules as the guard.

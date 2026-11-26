@@ -405,12 +405,15 @@ Newest phase at the bottom.
   ```
 
   This opens the Inspector UI, which spawns the server over stdio. **Tools → List Tools** shows the four
-  tools; try `list_directory` with no arguments, then reuse an entry's `path` in `get_file_info`.
+  read-only tools and, since step 8, `propose_batch` (D14); try `list_directory` with no arguments, then reuse an entry's `path` in `get_file_info`.
   (Documented, not exercised by the automated suite; the stdio smoke test covers the same transport.)
-- **Thin adapter.** `build_server(config, ops=None)` builds one `ReadOnlyOps` and registers exactly
-  `list_directory`, `get_file_info`, `search_files` and `read_text_file` as closures over it. The
+- **Thin adapter.** `build_server(config, ops=None, proposer=None)` builds one `ReadOnlyOps` and
+  registers `list_directory`, `get_file_info`, `search_files` and `read_text_file` as closures over it,
+  plus `propose_batch` over a `BatchProposer` that shares the same `PathGuard` (step 8, D14). The
   argument names, defaults and result dicts are `ReadOnlyOps`'s own (D11), and tests assert that every
-  MCP payload equals the direct call. Tests inject a temporary `Config`, so no test reads the real
+  MCP payload equals the direct call. **Building the server opens no transaction log**: the log is
+  opened lazily by the first *valid* `propose_batch` call, so starting the server, every read-only
+  call and every rejected proposal create no database (tested over the real client). Tests inject a temporary `Config`, so no test reads the real
   sandbox. The server does **not** load `.env` and does **not** require provider credentials: nothing in
   it reads an API key. That does not mean its process can never *contain* keys: like any child process,
   it inherits whatever environment variables its launcher has (an MCP client, the CLI agent, a shell
@@ -440,7 +443,7 @@ Newest phase at the bottom.
     - `tools/call`: arguments outside the tool's signature produce an `is_error` result
       (`Error executing tool <name>: INVALID_ARGUMENT: unknown argument(s) 'min_szie'; accepted arguments: ...`),
       and the tool function never runs. Tests spy on `ReadOnlyOps` to prove it was not called.
-    - `tools/list`: the four tools' input schemas are returned with `"additionalProperties": false`,
+    - `tools/list`: every tool's input schema is returned with `"additionalProperties": false`,
       so the advertised schema states the rule the server enforces. The result is copied, not
       mutated in place.
     - The accepted names come from each tool function's own `inspect.signature`, so the rule cannot
@@ -584,6 +587,7 @@ Newest phase at the bottom.
   |---|---|
   | `TransactionLog.open(path, *, create=True)` / `.from_config(config)` | explicit open/create; context manager; `close()` |
   | `create_batch(ops: Sequence[NewOperation], *, expires_at, summary) -> BatchRecord` | store a `proposed` batch, ops `pending`, `seq` 1..n in the given order |
+  | `create_batch_for(build, *, ttl, summary) -> BatchRecord` | same, for operations that depend on the id (step 8: the planned trash path contains it). `build(batch_id)` runs per id attempt, so a collision rebuilds them for the new id; `expires_at = created_at + ttl` from one clock reading |
   | `set_batch_state(batch_id, expected, new, *, error=None) -> bool` | CAS a batch transition; stamps `executed_at` / `finished_at` / `undone_at` |
   | `set_operation_status(op_id, expected, new, *, actual_dst=None, result_fp=None, error=None) -> bool` | CAS an op transition and record what happened |
   | `record_undo_skip(op_id, reason)` | note why undo left a `done` op in place |
@@ -608,3 +612,162 @@ Newest phase at the bottom.
   SQLite's own locking, plus compare-and-set.
 - **Durability across restarts** is tested by reopening in the same process and by reading the log
   from a separate Python process.
+
+### D14. `propose_batch` (`src/vaultkeeper/fileops/batch.py`)
+- **Contract.** `propose_batch(operations)` takes an ordered list of operation objects. Each one accepts
+  only the keys `op`, `src` and `dst`, and any other key is `INVALID_OPERATION`. A field an operation
+  doesn't use must be absent or `null`.
+
+  | op | fields | meaning |
+  |---|---|---|
+  | `mkdir` | `dst` | create **one** folder. Its parent must exist or be created by an earlier `mkdir` in the batch |
+  | `move` | `src`, `dst` | move `src` **into the folder** `dst`, keeping its name |
+  | `rename` | `src`, `dst` | give `src` the **name** `dst`, in the same folder (a separator is `INVALID_OPERATION`: use move) |
+  | `trash` | `src` | VaultKeeper picks the destination `<root of src>/<trash_dir_name>/<batch_id>/<seq>/<name>`; a caller `dst` is rejected |
+
+  The list must be non-empty (`INVALID_ARGUMENT`) and at most `limits.max_ops_per_batch` long
+  (`BATCH_TOO_LARGE`). Over MCP the advertised schema states the same shape (`enum` for `op`,
+  `additionalProperties: false` per item, `minItems`/`maxItems`). Enforcement is in `BatchProposer`,
+  not pydantic, so every problem gets a code and all of them are listed. The schema is attached by
+  `StrictArgumentsMiddleware` at `tools/list`, because the SDK evaluates tool annotations at module
+  scope.
+- **Paths.** Every caller path goes through PathGuard (D10), with no exceptions:
+  - sources use `resolve_source` (no links, no roots, no marker, no trash)
+  - `mkdir` targets and final move or rename targets use `resolve_destination`
+  - a move's destination folder uses `resolve_read`, which follows a link only if its target is inside a root
+
+  The **trash** path is never caller-supplied. A caller `dst` pointing into the trash, or a rename to the
+  trash folder's name at a root, stays `PROTECTED_PATH`. **The trash location is checked before the log is
+  opened.** VaultKeeper trusts `<root>/<trash_dir_name>` only if it is *absent* or an *ordinary folder*,
+  checked with `lstat` and never followed. An absent one is valid, and the executor creates it.
+  An existing file, symlink, junction or other reparse point there is `TRASH_UNAVAILABLE`. A link
+  could otherwise redirect trashed files somewhere else, even outside the roots. Inspection failures are
+  `PATH_INACCESSIBLE`. The volume check for `trash` uses the trash folder's own `st_dev` when it exists,
+  which catches a mount point there. Stored paths are the **canonical** absolute paths
+  (forward slashes). An operation targeting a folder an earlier `mkdir` plans gets that `mkdir`'s
+  spelling.
+- **Validation runs in order against the real disk plus the batch's own plan, and writes nothing.**
+  `_State` holds the folders earlier `mkdir`s create and the paths each earlier operation *claims*
+  (`created`, `target`, or `vacated` for a moved, renamed or trashed source). For each operation:
+
+  | Situation | Code |
+  |---|---|
+  | source missing (PathGuard) | `NOT_FOUND` (or the PathGuard code) |
+  | target already occupied on disk (file or folder, `mkdir` of an existing folder too) | `TARGET_EXISTS` (never overwritten) |
+  | two operations end at the same path | `DUPLICATE_TARGET` |
+  | parent / destination folder missing and not planned by an earlier `mkdir` | `PARENT_MISSING` |
+  | move into itself or a subfolder; move `dst` is a file | `INVALID_OPERATION` |
+  | move to the folder it's already in; rename to the identical name | `NO_CHANGE` |
+  | source and target on different volumes (would not be one atomic rename) | `CROSS_DEVICE` |
+  | `trash`: the root's trash location exists but is not an ordinary folder | `TRASH_UNAVAILABLE` |
+  | any other overlap with an earlier operation's paths | `BATCH_CONFLICT` |
+
+- **Dependent operations: only one kind is supported.** A target may sit inside a folder an earlier
+  `mkdir` creates, and `mkdir`s may chain (`mkdir A`, `mkdir A/B`, `move x → A/B`). Everything else that
+  touches an earlier operation's entries is refused with `BATCH_CONFLICT`, and the message suggests a
+  second batch:
+  - using an earlier move's destination, or a planned folder, as a **source**
+    (`move x → D`, then `rename D/x`)
+  - the same entry twice (`move x`, then `trash x`)
+  - anything inside or above an entry an earlier operation moves or trashes, or a folder holding a planned
+    `mkdir`
+  - **reusing a vacated path** (`rename b → x`, then `rename a → b`; a swap needs two batches)
+
+  **Why:** every source is then a real entry that exists *now*. It can be fingerprinted at propose
+  time, and Step 9 can re-check exactly that entry before acting. Supporting chains would mean
+  fingerprints for entries that don't exist yet, plus a virtual-filesystem simulation with prefix
+  rewriting. That is where subtle bugs live, for little gain: the agent can propose a follow-up batch.
+- **Deviations from the original plan (§6a):** missing parents are **not** auto-expanded into extra
+  `mkdir`s, and a `mkdir` of an existing folder is **rejected** (`TARGET_EXISTS`) rather than silently
+  dropped. Every stored operation is then exactly one the caller asked for (input index = `seq`), and undo
+  never has to guess which folders the batch created.
+- **Case.** Names are compared with `normcase` keys, so collisions follow the OS:
+  - **Windows:** `Report.pdf` collides with an existing `report.pdf`. Two targets differing only in case
+    are a `DUPLICATE_TARGET`.
+  - A **case-only rename of the same entry** (`notes.txt → Notes.txt`) is allowed and noted as
+    `case-only rename`, under two conditions. The requested name must be a **case variant** of the
+    source's name (`casefold` equal), and the occupying entry must be **the source's own directory
+    entry**: its canonical path, from strict `realpath`, which reports the on-disk spelling, is
+    **exactly** the source's canonical path string. The comparison is not `normcase`, which on Windows
+    would make two distinct spellings, such as a separately occupied `NOTES.TXT` next to `notes.txt`,
+    compare equal. A regression feeds the proposer a distinct canonical occupant and expects
+    `TARGET_EXISTS`.
+    Sharing an inode is **not** enough: a hard link `occupied.txt` to `a.txt` is a different name in the
+    folder, and renaming onto it would replace it, so it is `TARGET_EXISTS`. A regression covers this.
+    An earlier draft compared `(st_dev, st_ino)` and wrongly accepted this case. A case variant of
+    *another* entry is `TARGET_EXISTS` too.
+  - **Case-sensitive POSIX:** `notes.txt → Notes.txt` is an ordinary rename, and it collides only if
+    `Notes.txt` exists.
+  - A case-*insensitive* POSIX volume (e.g. macOS) is not modeled at propose time. The executor's
+    no-overwrite primitive is the backstop there.
+
+  Tests cover both platforms, and the POSIX one skips on a case-insensitive filesystem.
+- **All problems at once.** Validation continues past a bad operation and raises `BatchRejected`
+  (`BATCH_REJECTED`). Its `.problems` holds `[{index, op, code, message}]`, and its message reads
+  `N of M operation(s) are invalid; nothing was stored. op 2 (move): CODE: ...; ...`. Over MCP that
+  becomes one coded tool error (D12). A failed operation claims nothing, so a later operation that
+  depended on it reports its own problem (e.g. `PARENT_MISSING` after a failed `mkdir`).
+- **Storage.** Only a fully valid batch is stored, in **one transaction**, through
+  `TransactionLog.create_batch_for` (D13):
+  - state `proposed`, operations `pending`, `seq` = input order
+  - canonical `src` / `dst`
+  - for `trash`, `dst` is the planned trash path, which contains the generated `batch_id`
+  - `expires_at = created_at + limits.proposal_ttl_minutes`
+  - a source fingerprint `{type, mtime_ns, dev, ino}`, plus `size` for files, taken with `lstat`
+
+  The log is opened **lazily**, on the first valid proposal (`TransactionLog.from_config`, which re-checks
+  that the database is outside every root). A rejected proposal therefore never creates a database or a
+  row, even when the log already exists (tested both ways).
+- **Result** (JSON): `batch_id`, `state`, `created_at`, `expires_at` (UTC ISO), `op_count`, `summary`
+  (`"2 mkdir, 2 move, 1 rename, 1 trash"`), and `operations`, a list of `[{seq, op, src, dst, src_rel,
+  dst_rel, note?}]` in execution order. It also includes `preview`, a text table, e.g.:
+
+  ```
+  Batch 20261126-100000-ab12: 1 mkdir, 1 move, 1 trash (proposed; expires 2026-11-26T10:15:00.000000+00:00)
+    1. MKDIR  Sorted
+    2. MOVE   Downloads/b.pdf -> Sorted/b.pdf
+    3. TRASH  old.log -> .vaultkeeper_trash/20261126-100000-ab12/3/old.log  (recoverable with undo)
+  Nothing has been changed yet. Executing this batch requires the user's approval.
+  ```
+
+  `*_rel` is relative to the entry's own root, and the structured `src`/`dst` are always the canonical
+  absolute paths. **With more than one root configured, the preview labels roots.** It adds a legend line,
+  `Roots: [R1] D:/…/sandbox; [R2] D:/…/photos`, and prefixes every path, as in
+  `MOVE   [R1] a.txt -> [R2] a.txt`. A cross-root move can therefore never read like `a.txt -> a.txt`.
+  With a single root the preview stays unlabeled.
+- **TTL.** The config loader accepts any positive integer (D8, deliberately unchanged), but
+  `timedelta(minutes=10**30)` overflows, and so does an expiry past year 9999. Before validating, and so
+  before the log can be opened, the proposer builds the TTL and adds it to the current time. Failure is
+  `CONFIG_UNSUPPORTED`, naming `limits.proposal_ttl_minutes`, instead of a raw `OverflowError`. The
+  message deliberately does **not** include the value. Formatting an integer with thousands of digits as
+  decimal raises `ValueError` (Python's int-to-string digit limit), which would replace the coded error.
+  A regression uses a ~6000-digit TTL and checks that the log stays unopened. As
+  defense in depth, `create_batch_for` also turns an unrepresentable `created_at + ttl` into
+  `INVALID_ARGUMENT` before writing. Both are tested, along with a check that `load_config` still accepts
+  `10**30`.
+- **Never touches an allowed root.** Proposing only inspects (`lstat`, `stat`, `realpath`). Tests compare a
+  full snapshot of every entry's type, size and mtime (folders included) before and after, for both valid
+  and rejected batches, and assert that no trash folder appears. Two proposals touching the same entry are
+  both accepted, because neither has run. Step 9 makes the second one stale once the first executes.
+- **What Step 9 must revalidate before executing** (a proposal is a point-in-time answer, D10):
+  1. **State and TTL:** compare-and-set `proposed → executing`. Past `expires_at`, the batch becomes
+     `expired` and nothing is touched.
+  2. **Every source** again through `resolve_source` (containment, protection, still not a link), and
+     its fingerprint against `src_fp`. Identity (`dev`, `ino`), type and `mtime_ns` always count, plus
+     `size` for files. **A folder's changed `mtime_ns` also makes the batch stale** (decision for Step 9):
+     it changes when a *direct* child is added, removed or renamed, which may change what the user
+     approved moving or trashing. It **cannot** detect every change deeper in the subtree. Editing a file
+     two levels down, or a change inside a subfolder, leaves the top folder's `mtime_ns` alone, and some
+     filesystems update folder times lazily. This is a cheap tripwire, not a content hash of the tree.
+     Any mismatch means `stale`, with nothing touched.
+  3. **Every target** again through `resolve_destination`: still inside a root, not protected, still
+     free (or, for a case-only rename, still occupied only by the same entry). The parent must exist by the
+     time the operation runs, because earlier `mkdir`s have run by then.
+  4. **Immediately before each mutation**, re-resolve that operation's paths and act only on the fresh
+     `SafePath`, using no-overwrite primitives (`os.mkdir` without `exist_ok`; a rename that refuses an
+     existing target; the case-only two-step rename on Windows). The tiny race between the last check
+     and the OS call remains the accepted TOCTOU from D10.
+  5. **Trash:** immediately before each trash mutation, recheck the trusted trash path the same way
+     as at propose time (`lstat`, absent or an ordinary folder, never a link). Then create
+     `<trash>/<batch_id>/<seq>/` without `exist_ok`, checking each level the same way, and record
+     `actual_dst` for where the entry really went.

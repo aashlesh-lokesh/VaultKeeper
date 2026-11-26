@@ -26,7 +26,8 @@ from vaultkeeper.fileops.server import SERVER_NAME, build_server  # noqa: E402
 
 pytestmark = pytest.mark.anyio
 
-TOOL_NAMES = {"list_directory", "get_file_info", "search_files", "read_text_file"}
+READ_ONLY_TOOLS = {"list_directory", "get_file_info", "search_files", "read_text_file"}
+TOOL_NAMES = READ_ONLY_TOOLS | {"propose_batch"}
 
 
 @pytest.fixture
@@ -83,13 +84,17 @@ def error_text(result) -> str:
 # --- discovery -----------------------------------------------------------------------------------
 
 
-async def test_lists_exactly_the_four_read_only_tools(server):
+async def test_lists_the_four_read_only_tools_and_propose_batch(server):
     async with Client(server) as client:
         tools = {t.name: t for t in (await client.list_tools()).tools}
     assert set(tools) == TOOL_NAMES
-    for tool in tools.values():
-        assert tool.annotations.read_only_hint is True and tool.annotations.destructive_hint is False
-        assert "path" in tool.description
+    for name in READ_ONLY_TOOLS:
+        assert tools[name].annotations.read_only_hint is True and tools[name].annotations.destructive_hint is False
+        assert "path" in tools[name].description
+    propose = tools["propose_batch"].annotations
+    # it records a batch (not read-only, not idempotent) but changes no file (not destructive)
+    assert propose.read_only_hint is False and propose.destructive_hint is False and propose.idempotent_hint is False
+    assert "WITHOUT executing" in tools["propose_batch"].description
 
 
 async def test_input_schemas_preserve_names_types_and_defaults(server):
@@ -320,3 +325,92 @@ async def test_stdio_console_script_from_another_working_directory(root: Path, t
     assert listing["path"] == root.resolve().as_posix()  # the temp config, not the real sandbox
     assert [e["name"] for e in listing["entries"]] == ["Docs", "Photos"]
     assert error.count("PATH_OUTSIDE_ROOTS") == 1
+
+
+# --- propose_batch -----------------------------------------------------------------------------------
+
+
+def tree(folder: Path) -> list[str]:
+    return sorted(str(p.relative_to(folder)) for p in folder.rglob("*"))
+
+
+async def test_propose_batch_schema_advertises_the_operation_shape(server, config):
+    async with Client(server) as client:
+        schema = {t.name: t.input_schema for t in (await client.list_tools()).tools}["propose_batch"]
+    assert schema["required"] == ["operations"] and schema["additionalProperties"] is False
+    operations = schema["properties"]["operations"]
+    assert operations["type"] == "array" and operations["minItems"] == 1
+    assert operations["maxItems"] == config.limits.max_ops_per_batch
+    item = operations["items"]
+    assert item["additionalProperties"] is False and item["required"] == ["op"]
+    assert set(item["properties"]) == {"op", "src", "dst"}
+    assert item["properties"]["op"]["enum"] == ["mkdir", "move", "rename", "trash"]
+
+
+async def test_server_start_and_read_only_calls_create_no_database(server, config):
+    async with Client(server) as client:
+        await client.list_tools()
+        payload(await client.call_tool("list_directory", {}))
+        payload(await client.call_tool("search_files", {"query": "notes"}))
+        error_text(await client.call_tool("get_file_info", {"path": "missing"}))
+    assert not config.db_path.exists() and not config.db_path.parent.exists()
+
+
+async def test_successful_proposal_over_a_real_client(server, config, root: Path):
+    before = tree(root)
+    operations = [
+        {"op": "mkdir", "dst": "Archive"},
+        {"op": "move", "src": "Docs/report.pdf", "dst": "Archive"},
+        {"op": "trash", "src": "Photos/IMG_1.jpg"},
+    ]
+    async with Client(server) as client:
+        result = payload(await client.call_tool("propose_batch", {"operations": operations}))
+    batch_id = result["batch_id"]
+    assert result["state"] == "proposed" and result["summary"] == "1 mkdir, 1 move, 1 trash"
+    assert [(o["seq"], o["op"], o["dst_rel"]) for o in result["operations"]] == [
+        (1, "mkdir", "Archive"),
+        (2, "move", "Archive/report.pdf"),
+        (3, "trash", f".vaultkeeper_trash/{batch_id}/3/IMG_1.jpg"),
+    ]
+    assert "MOVE   Docs/report.pdf -> Archive/report.pdf" in result["preview"]
+    assert tree(root) == before  # proposing changed nothing on disk
+
+    from vaultkeeper.fileops.txlog import TransactionLog
+
+    assert config.db_path.exists()  # the first valid proposal opened the log
+    with TransactionLog.open(config.db_path, create=False) as log:
+        stored = log.get_batch(batch_id)
+    assert stored is not None and [o.dst for o in stored.operations] == [o["dst"] for o in result["operations"]]
+
+
+async def test_rejected_proposal_over_a_real_client(server, config, root: Path):
+    before = tree(root)
+    operations = [
+        {"op": "move", "src": "Docs/report.pdf", "dst": "Photos"},
+        {"op": "move", "src": "Docs/notes.txt", "dst": "../outside"},
+        {"op": "trash", "src": "Docs/report.pdf"},
+        {"op": "trash", "src": "Photos/IMG_1.jpg", "dst": "Docs"},
+    ]
+    async with Client(server) as client:
+        text = error_text(await client.call_tool("propose_batch", {"operations": operations}))
+    assert text.count("BATCH_REJECTED") == 1 and "3 of 4 operation(s) are invalid; nothing was stored" in text
+    assert "op 2 (move): PATH_OUTSIDE_ROOTS" in text
+    assert "op 3 (trash): BATCH_CONFLICT" in text
+    assert "op 4 (trash): INVALID_OPERATION" in text
+    assert tree(root) == before
+    assert not config.db_path.exists()  # rejected before the log was ever opened
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"operations": "mkdir New"},
+        {"operations": [{"op": "mkdir", "dst": "New"}], "dry_run": True},
+        {},
+    ],
+)
+async def test_propose_batch_arguments_are_strict(server, config, args):
+    async with Client(server) as client:
+        result = await client.call_tool("propose_batch", args)
+    assert result.is_error is True
+    assert not config.db_path.exists()

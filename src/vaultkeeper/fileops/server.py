@@ -4,7 +4,9 @@ Launch:  vaultkeeper-fileops [--config PATH]
          (config selection: --config, then VAULTKEEPER_CONFIG, then config/config.yaml; see D8)
 
 stdout carries the MCP protocol and nothing else. This module never prints; the SDK logs to stderr.
-The tools are a thin adapter over ReadOnlyOps: same argument names, defaults and result dicts.
+The tools are a thin adapter over ReadOnlyOps and BatchProposer: same argument names, defaults and
+result dicts. The transaction log is opened lazily, on the first valid propose_batch call, so
+starting the server or using the read-only tools creates no database.
 """
 
 from __future__ import annotations
@@ -22,17 +24,47 @@ from pydantic import BaseModel, Field
 
 from vaultkeeper.common.config import Config, ConfigError, load_config
 from vaultkeeper.common.errors import VaultError
+from vaultkeeper.fileops.batch import BatchProposer
 from vaultkeeper.fileops.readonly import ReadOnlyOps
 
 SERVER_NAME = "vaultkeeper-fileops"
 
 INSTRUCTIONS = (
-    "Read-only access to the user's allowed folders. Every result entry has an absolute 'path': "
+    "Access to the user's allowed folders. Every result entry has an absolute 'path': "
     "pass that exact string to follow-up calls (it works in every allowed root; 'rel' is for display). "
+    "Changes are only ever PROPOSED here (propose_batch); nothing on disk changes until a proposed "
+    "batch is executed with the user's approval. "
     "Errors start with a stable code such as PATH_OUTSIDE_ROOTS or NOT_FOUND."
 )
 
 READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
+# propose_batch changes no file, but it does record a new batch in the log on every call.
+PROPOSE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False)
+
+
+def _operations_schema(max_ops: int) -> dict[str, Any]:
+    """Advertised shape of propose_batch's operations. BatchProposer enforces the same rules (and
+    reports every problem with a code) instead of the SDK's generic pydantic messages."""
+    return {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": max_ops,
+        "items": {
+            "type": "object",
+            "properties": {
+                "op": {"type": "string", "enum": ["mkdir", "move", "rename", "trash"]},
+                "src": {"type": "string", "description": "Entry to move, rename or trash (not used by mkdir)."},
+                "dst": {
+                    "type": "string",
+                    "description": "mkdir: the folder to create. move: the destination FOLDER. "
+                    "rename: the new NAME only. trash: not used.",
+                },
+            },
+            "required": ["op"],
+            "additionalProperties": False,
+        },
+        "description": "Operations in execution order.",
+    }
 
 T = TypeVar("T")
 
@@ -49,6 +81,9 @@ OptionalPathArg = Annotated[
 ]
 OptionalStr = Annotated[str | None, Field(strict=True)]
 OptionalInt = Annotated[int | None, Field(strict=True)]
+# Each operation object is validated by BatchProposer (one code per problem, every problem listed),
+# not by pydantic, so the SDK only checks "a list of JSON objects" here.
+OperationsArg = Annotated[list[dict[str, Any]], Field(strict=True, description="Operations in execution order.")]
 
 
 def _call(fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
@@ -71,11 +106,18 @@ class StrictArgumentsMiddleware:
       - tools/call: if `arguments` names anything outside the tool's signature, return an
         is_error result immediately; the tool function (and ReadOnlyOps) never runs.
       - tools/list: add "additionalProperties": false to those tools' input schemas, so the
-        advertised schema states the same rule the server enforces.
+        advertised schema states the same rule the server enforces. `properties` can also replace
+        individual property schemas (propose_batch advertises its operation shape this way, while
+        BatchProposer, not pydantic, enforces it).
     """
 
-    def __init__(self, allowed: Mapping[str, frozenset[str]]):
+    def __init__(
+        self,
+        allowed: Mapping[str, frozenset[str]],
+        properties: Mapping[str, Mapping[str, dict[str, Any]]] | None = None,
+    ):
         self._allowed = allowed  # tool name -> accepted argument names (filled in by build_server)
+        self._properties = properties or {}  # tool name -> {argument: advertised schema}
 
     async def __call__(self, ctx: Any, call_next: Callable[[Any], Any]) -> Any:
         if ctx.method == "tools/call" and isinstance(ctx.params, dict):
@@ -110,7 +152,7 @@ class StrictArgumentsMiddleware:
             return {**result, "tools": tools}
         if isinstance(result, BaseModel) and hasattr(result, "tools"):
             tools = [
-                t.model_copy(update={"input_schema": {**t.input_schema, "additionalProperties": False}})
+                t.model_copy(update={"input_schema": self._closed(t.name, t.input_schema)})
                 if t.name in self._allowed
                 else t
                 for t in result.tools
@@ -118,23 +160,37 @@ class StrictArgumentsMiddleware:
             return result.model_copy(update={"tools": tools})
         return result
 
+    def _closed(self, name: str, schema: dict[str, Any]) -> dict[str, Any]:
+        closed = {**schema, "additionalProperties": False}
+        overrides = self._properties.get(name)
+        if overrides and isinstance(schema.get("properties"), dict):
+            closed["properties"] = {**schema["properties"], **overrides}
+        return closed
+
     def _closed_tool_dict(self, tool: Any) -> Any:
         if not isinstance(tool, dict) or tool.get("name") not in self._allowed:
             return tool
         schema = tool.get("inputSchema")
         if not isinstance(schema, dict):
             return tool
-        return {**tool, "inputSchema": {**schema, "additionalProperties": False}}
+        return {**tool, "inputSchema": self._closed(tool["name"], schema)}
 
 
-def build_server(config: Config, ops: ReadOnlyOps | None = None) -> MCPServer:
-    """Create the server for `config`. Tests pass their own Config (and optionally ReadOnlyOps)."""
+def build_server(config: Config, ops: ReadOnlyOps | None = None, proposer: BatchProposer | None = None) -> MCPServer:
+    """Create the server for `config`. Tests pass their own Config (and optionally ReadOnlyOps and
+    BatchProposer). Nothing here opens the transaction log."""
     ops = ops or ReadOnlyOps(config)
+    proposer = proposer or BatchProposer(config, ops.guard)
     allowed_arguments: dict[str, frozenset[str]] = {}
     server = MCPServer(
         SERVER_NAME,
         instructions=INSTRUCTIONS,
-        middleware=[StrictArgumentsMiddleware(allowed_arguments)],
+        middleware=[
+            StrictArgumentsMiddleware(
+                allowed_arguments,
+                {"propose_batch": {"operations": _operations_schema(config.limits.max_ops_per_batch)}},
+            )
+        ],
     )
 
     @server.tool(
@@ -207,9 +263,29 @@ def build_server(config: Config, ops: ReadOnlyOps | None = None) -> MCPServer:
     ) -> dict[str, Any]:
         return _call(ops.read_text_file, path, max_chars)
 
+    @server.tool(
+        annotations=PROPOSE,
+        description=(
+            "Propose an ordered batch of file changes WITHOUT executing it. Operations: "
+            "mkdir {dst: folder} creates one folder (its parent must exist or be created by an earlier mkdir); "
+            "move {src, dst: destination folder} keeps the name; rename {src, dst: new name only}; "
+            "trash {src} moves it to VaultKeeper's trash (recoverable; never 'delete'). "
+            "Use absolute 'path' values from previous results. The whole batch is validated first: "
+            "any problem rejects it with BATCH_REJECTED listing every problem, and nothing is stored. "
+            "Existing files are never overwritten (TARGET_EXISTS). Acting twice on the same entry in one "
+            "batch is not supported (BATCH_CONFLICT). On success returns batch_id, expires_at and an "
+            "ordered preview; the batch only runs later, after the user approves it."
+        ),
+    )
+    def propose_batch(operations: OperationsArg) -> dict[str, Any]:
+        return _call(proposer.propose_batch, operations)
+
+    # The advertised item schema (with the configured maxItems) is attached at tools/list time by
+    # StrictArgumentsMiddleware, because annotations are evaluated at module scope (PEP 563).
+
     # Accepted argument names come straight from each tool function's signature, so the
     # middleware's rule can never drift from the registered schema.
-    for fn in (list_directory, get_file_info, search_files, read_text_file):
+    for fn in (list_directory, get_file_info, search_files, read_text_file, propose_batch):
         allowed_arguments[fn.__name__] = frozenset(inspect.signature(fn).parameters)
     return server
 

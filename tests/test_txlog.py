@@ -247,6 +247,56 @@ def test_endless_collisions_give_up_cleanly(db_path: Path, clock: Clock):
         assert len(log.list_history()) == 1
 
 
+
+def test_create_batch_for_builds_operations_for_the_generated_id(log: TransactionLog, clock: Clock):
+    seen: list[str] = []
+
+    def build(batch_id: str) -> list[NewOperation]:
+        seen.append(batch_id)
+        return [NewOperation("trash", src="D:/s/old.txt", dst=f"D:/s/.vaultkeeper_trash/{batch_id}/1/old.txt")]
+
+    batch = log.create_batch_for(build, ttl=timedelta(minutes=7), summary="1 trash")
+    assert seen == [batch.batch_id]
+    assert batch.operations[0].dst == f"D:/s/.vaultkeeper_trash/{batch.batch_id}/1/old.txt"
+    assert batch.created_at == "2026-11-26T10:00:00.000000+00:00"
+    assert batch.expires_at == "2026-11-26T10:07:00.000000+00:00"  # created_at + ttl, same clock reading
+
+
+def test_create_batch_for_rebuilds_after_an_id_collision(db_path: Path, clock: Clock):
+    tokens = iter(["aaaa", "aaaa", "bbbb"])
+    with TransactionLog.open(db_path, clock=clock, token=lambda: next(tokens)) as log:
+        new_batch(log, clock)  # takes ...-aaaa
+        seen: list[str] = []
+
+        def build(batch_id: str) -> list[NewOperation]:
+            seen.append(batch_id)
+            return [NewOperation("mkdir", dst=f"D:/s/{batch_id}")]
+
+        batch = log.create_batch_for(build, ttl=timedelta(minutes=1), summary="1 mkdir")
+    assert [i[-4:] for i in seen] == ["aaaa", "bbbb"]  # rebuilt for the id that was actually stored
+    assert batch.batch_id.endswith("-bbbb") and batch.operations[0].dst == f"D:/s/{batch.batch_id}"
+
+
+
+def test_create_batch_for_rejects_an_unrepresentable_expiry(log: TransactionLog, db_path: Path):
+    build = lambda _id: [NewOperation("mkdir", dst="D:/s/x")]  # noqa: E731
+    assert code(log.create_batch_for, build, ttl=timedelta.max, summary="1 mkdir") == "INVALID_ARGUMENT"
+    assert raw_count(db_path, "batches") == 0
+
+@pytest.mark.parametrize(
+    "build, ttl",
+    [
+        (lambda _id: [], timedelta(minutes=1)),
+        (lambda _id: ["nope"], timedelta(minutes=1)),
+        (lambda _id: [NewOperation("mkdir", dst="D:/s/x")], timedelta(0)),
+        (lambda _id: [NewOperation("mkdir", dst="D:/s/x")], 15),
+        ("not callable", timedelta(minutes=1)),
+    ],
+)
+def test_create_batch_for_rejects_bad_input_without_writing(log: TransactionLog, db_path: Path, build, ttl):
+    assert code(log.create_batch_for, build, ttl=ttl, summary="x") == "INVALID_ARGUMENT"
+    assert raw_count(db_path, "batches") == 0 and raw_count(db_path, "operations") == 0
+
 @pytest.mark.parametrize(
     "ops",
     [

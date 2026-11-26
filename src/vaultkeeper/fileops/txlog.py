@@ -2,7 +2,7 @@
 
 Nothing here touches the disk on import. A database file is created only by an explicit
 TransactionLog.open(path) or TransactionLog.from_config(config); open(..., create=False) refuses
-to create one. The read-only MCP server never opens the log.
+to create one. The MCP server opens it lazily, on the first valid propose_batch call (D14).
 
 The log records what was PLANNED (a batch and its ordered operations) and what HAPPENED (status
 changes, the actual destination, fingerprints, errors). SQLite keeps the log itself consistent:
@@ -25,7 +25,7 @@ import time
 from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -438,27 +438,59 @@ class TransactionLog:
         """Insert a 'proposed' batch and all its operations (status 'pending', seq 1..n in the
         given order) in ONE transaction: either all of it is stored or none of it is."""
         ops = list(operations)
+        self._check_operations(ops)  # fail before touching the database
+        return self._insert_batch(lambda _batch_id: ops, lambda _created: expires_at, summary)
+
+    def create_batch_for(
+        self,
+        build: Callable[[str], Sequence[NewOperation]],
+        *,
+        ttl: timedelta,
+        summary: str,
+    ) -> BatchRecord:
+        """Like create_batch, for operations that depend on the batch id (the planned trash path
+        contains it). `build(batch_id)` is called once per id attempt, so after a batch_id
+        collision the operations are rebuilt for the new id. expires_at = created_at + ttl."""
+        if not callable(build):
+            raise VaultError(INVALID_ARGUMENT, "build must be callable")
+        if not isinstance(ttl, timedelta) or ttl <= timedelta(0):
+            raise VaultError(INVALID_ARGUMENT, "ttl must be a positive timedelta")
+        return self._insert_batch(build, lambda created: created + ttl, summary)
+
+    @staticmethod
+    def _check_operations(ops: list[Any]) -> list[tuple[NewOperation, str | None]]:
         if not ops:
             raise VaultError(INVALID_ARGUMENT, "a batch needs at least one operation")
-        if not isinstance(summary, str):
-            raise VaultError(INVALID_ARGUMENT, "summary must be a string")
         for i, op in enumerate(ops, start=1):
             if not isinstance(op, NewOperation):
                 raise VaultError(INVALID_ARGUMENT, f"operation {i} must be a NewOperation")
             if op.op not in OPERATION_TYPES:
                 raise VaultError(INVALID_ARGUMENT, f"operation {i}: unknown op {op.op!r}")
-        encoded = [(op, _json_or_none(op.src_fp, f"operation {i} src_fp")) for i, op in enumerate(ops, start=1)]
+        return [(op, _json_or_none(op.src_fp, f"operation {i} src_fp")) for i, op in enumerate(ops, start=1)]
 
+    def _insert_batch(
+        self,
+        build: Callable[[str], Sequence[NewOperation]],
+        expiry: Callable[[datetime], datetime],
+        summary: str,
+    ) -> BatchRecord:
+        if not isinstance(summary, str):
+            raise VaultError(INVALID_ARGUMENT, "summary must be a string")
         created = self._clock()
+        try:
+            expires_at = expiry(created)
+        except (OverflowError, ValueError) as exc:  # e.g. created + an enormous ttl
+            raise VaultError(INVALID_ARGUMENT, f"expiry is not a representable time: {exc}") from exc
         with self._lock:
             for _attempt in range(5):  # retry only on a batch_id collision
                 batch_id = f"{created.astimezone(timezone.utc):%Y%m%d-%H%M%S}-{self._token()}"
+                encoded = self._check_operations(list(build(batch_id)))
                 try:
                     with self._write():
                         self._conn.execute(
                             "INSERT INTO batches (batch_id, state, created_at, expires_at, op_count, summary)"
                             " VALUES (?, 'proposed', ?, ?, ?, ?)",
-                            (batch_id, _iso(created), _iso(expires_at), len(ops), summary),
+                            (batch_id, _iso(created), _iso(expires_at), len(encoded), summary),
                         )
                         for seq, (op, src_fp) in enumerate(encoded, start=1):
                             self._conn.execute(

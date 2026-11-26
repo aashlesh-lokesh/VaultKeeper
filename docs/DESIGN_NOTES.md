@@ -36,3 +36,36 @@ Newest phase at the bottom.
   CLI, the MCP Inspector and tests all resolve the same paths.
 - The SQLite transaction log lives in `data/`, **outside** `allowed_roots`, so the agent cannot
   move or trash its own audit trail.
+
+### D6. Sandbox generator (`scripts/make_sandbox.py`)
+- **Deterministic:** a fixed seed (`SEED = 42`) drives every byte, and mtimes come from a **fixed
+  window** (2023-01-01 to 2026-06-30), not "the last N years from now". Two builds are byte- and
+  mtime-identical, which a test checks. Phase 5 eval can rebuild exactly the same starting state.
+  Archives embed fixed timestamps too, because zip/tar would otherwise store "now".
+- **Write confinement, three independent layers:**
+  1. The CLI has no path option; it always targets `<project>/sandbox`. `build_sandbox()` (used by
+     tests with `tmp_path`) refuses any target folder not named `sandbox`, or a symlink/junction.
+  2. Every write goes through `_ensure_inside()`, which canonicalizes the path and checks containment.
+     This catches bugs such as a `..` in a generated name.
+  3. `--reset` deletes only a folder containing the `.vaultkeeper_sandbox` marker. A test checks that a
+     folder without it is left untouched.
+- **Real files vs placeholders (no new dependencies):** TXT/MD/CSV/JSON/PY/LOG, **PDF** (hand-written
+  objects plus xref table; PDF is a text format), **DOCX** (a zip of three XML parts), ZIP, TAR.GZ,
+  PNG (zlib + CRC chunks) and GIF are **real, valid files**. **JPG, MP3, MP4, XLSX, PPTX, BIN and the
+  Office lock file are placeholders**: correct extension and magic bytes, random payload. Phase 1 only
+  looks at names and metadata; Phase 2 indexes PDF/DOCX/MD/TXT, which are all real.
+- **Deliberate mess, so filters and conflicts get exercised:**
+  - duplicate names in different folders (`notes.txt` ×3, `report.docx` ×2, `assignment1.py` ×2)
+  - a case-only clash across folders (`Downloads/report.pdf` vs `Desktop/Report.pdf`,
+    `IMG_0042.JPG` vs `img_0042.jpg`): merging them must hit a case-insensitive CONFLICT on Windows
+  - duplicate-looking names in one folder (`invoice_2024 (1).pdf`, `- Copy`)
+  - spaces, `& # [ ] ( )`, en dash, accents, Japanese, emoji, a name over 100 chars
+  - a 0-byte file, a ~2 MB file, and 3 empty folders
+- **Deviation from the plan:** the `--path`, `--seed` and `--clear-history` flags were dropped. A path
+  flag contradicts "only ever write inside sandbox/", and a seed flag would undermine reproducibility.
+- **Follow-up for step 4:** the marker file sits inside the allowed root. PathGuard should treat it as
+  protected, or the agent could trash it and block `--reset`.
+
+### D7. LLM model during development
+- `GROQ_MODEL=openai/gpt-oss-20b` is the **development** model. One model will be fixed (and recorded
+  here) **before the Phase 5 eval**, so results are comparable across runs.

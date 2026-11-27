@@ -1266,3 +1266,125 @@ source changes**: every check below passed on the first run.
   - The real sandbox and `data/` were never used.
   - The WSL runner has no MCP SDK, so the MCP tests, including the new workflow test, run only in the
     Windows venv.
+
+### D18. LLM client (`src/vaultkeeper/agent/llm.py`)
+- **What it is.** An async client over the **OpenAI-compatible Chat Completions API**, using the SDK
+  already in `uv.lock` (`openai` 3.59, on `httpx2`), for step 13's async MCP loop. It is **not wired
+  in yet**: no CLI, agent loop or MCP wiring here.
+- **Environment contract** (`.env.example`, unchanged). The client reads an **injected mapping**, or
+  `os.environ` when none is given. **It never loads `.env`**: the step 13 entry point does that.
+  - `LLM_PROVIDER` names the primary profile (required). `LLM_FALLBACK` is a comma-separated list of
+    backups, kept **in order**. Names are case-insensitive; blanks, duplicates and the primary itself
+    are dropped.
+  - Profile `<NAME>` reads `<NAME>_BASE_URL`, `<NAME>_API_KEY` and `<NAME>_MODEL`. **Each profile
+    gets its own SDK client with only its own key.**
+  - **`ollama` (the optional, documented convention):** `OLLAMA_BASE_URL` + `/v1` (not doubled if
+    already present), and `OLLAMA_CHAT_MODEL`. No key is needed: `OLLAMA_API_KEY` is used if set,
+    otherwise a placeholder, since the SDK requires one.
+  - **Profile URLs are validated before any SDK client is built** (`url_problem`). A URL is accepted
+    only if it is `http://` or `https://`, has a host and a valid port, has no spaces or control
+    characters, has no query string or fragment, and has **no embedded credentials** (`user:pass@`
+    or `key@`; the key belongs in `_API_KEY`). It must **also parse with the transport's own URL
+    parser** (`httpx2.URL`). An emoji host such as `😀.test` passes the standard-library checks but
+    raises `InvalidURL` when the SDK client is built, which made an earlier draft fail at startup even
+    as a mere backup. Valid IDNA hosts such as `bücher.test` are fine. The reason names the variable
+    but **never repeats the URL**, because it could hold a credential (the `InvalidURL` text quotes it,
+    so it is not reused).
+  - **Building the SDK clients is guarded too.** If one fails for a reason the checks missed, a
+    **backup** is skipped (`could not be set up (<ExceptionType>)`) and a **primary** becomes a
+    sanitized `LLM_CONFIG`; neither repeats the exception text, the URL or the key.
+  - **Incomplete or malformed primary:** `LLM_CONFIG`, raised when the client is built. The message
+    names only variables and reasons (e.g. `set GROQ_API_KEY`, or `GROQ_BASE_URL must not contain
+    embedded credentials …`), never values.
+  - **Incomplete or malformed backup:** **skipped, not an error**, and listed in
+    `client.skipped_backups` as `("gemini", "GEMINI_API_KEY not set")` or the URL reason, so the CLI
+    can say so. A blank backup key, exactly as in `.env.example`, therefore never stops a correctly
+    configured primary (tested).
+- **Requests stay on the configured endpoint: redirects are never followed.** The SDK's default HTTP
+  client (`DefaultAsyncHttpxClient`) **follows redirects** (verified). With a mocked `307`, the prompt
+  went to an unconfigured host; the SDK had stripped `Authorization`, but the request contents still
+  left. The client therefore sets `follow_redirects = False` on every HTTP client, both the default one
+  and any injected through `http_client_factory`, even one created with `follow_redirects=True`. A
+  3xx is a provider failure (`redirected (HTTP 307); redirects are not followed`), not retried, and the
+  next backup is tried. A regression checks that the redirect target receives **no request**.
+- **Call and result.** `await client.chat(messages, tools=None, *, tool_choice=None) -> ChatResult`:
+  - `provider` and `model` say who answered, where `model` is what the response reports.
+  - `content`, `finish_reason`, and `tool_calls`: `(id, name, arguments)`, where `arguments` is the
+    **raw JSON text unchanged**. The caller parses it, so a malformed argument string reaches the
+    agent loop intact.
+  - `failures` lists the providers that failed first, with reasons; `used_fallback` says whether any
+    did.
+  - `message()` gives the assistant message for the history, with tool-call ids, names and arguments
+    preserved for the matching `tool` results.
+
+  `tools` is sent only when given. `aclose()` or `async with` closes the clients. **Every call starts
+  again at the primary**, with no sticky state.
+- **Retry policy (the only one).** SDK retries are **disabled** (`max_retries=0`) and the timeout is
+  `request_timeout_seconds`. For each provider, in order, there is **one attempt plus
+  `llm.max_retries` retries**:
+
+  | Outcome | Handling |
+  |---|---|
+  | timeout, connection failure, HTTP 408 / 409 / 429 / 5xx | **retried** after `delay = min(ldexp(base, min(n−1, k)), cap)` plus jitter, never above the cap, where `k = ceil(log2(cap) − log2(base))` is the number of doublings needed to reach the cap. **The doubling continues exactly until it reaches the cap**, and the exponent is bounded by `k` (computed with logarithms and applied with `ldexp`), so it can neither overflow nor flatten early. Two earlier drafts got this wrong: `max_retries=1025` overflowed despite the 20 s cap, and a fixed cutoff of 64 left `base=1e-18` stuck near 18.45 s below a 20 s cap. A third draft still computed `base · 2^k` itself: with `base=1.0` and `cap=sys.float_info.max`, `k=1024` and `2^1024` is not a float, so attempt 1025 raised `OverflowError` before `min()` could apply the cap. **Once the exponent reaches `k` the delay is the configured cap, without computing the power** (and `cap + jitter`, which may round to `inf`, is clipped to the cap). Regressions cover all three, plus `base=5e-324` with 1100 retries and the existing default-sequence tests. Jitter is `uniform(0, delay/4)` and **can never exceed the cap**. **`Retry-After`** is read as **seconds or an HTTP-date** (RFC 9110, against the injectable `clock`): within the cap it is honored, a past date means 0, and **beyond the cap** (e.g. a quota reset, or `inf`) moves to the next provider **immediately, without another request**. An earlier draft ignored dates and retried the primary. An unreadable value (`soon`, `nan`) falls back to our own backoff, and so does an **out-of-range date** such as `Fri, 04 Dec 2026 21:00:00 +9999999999999999`: its offset raised `OverflowError` under the default settings in an earlier draft, and it is now just another malformed header (the next primary attempt runs after the normal delay; regression). Retries exhausted: next provider |
+  | HTTP 3xx | **redirects are not followed**: not retried; next provider |
+  | HTTP 401 / 403 (**authentication**) | **not retried**: that key is wrong, but another provider's may work, so move to the next provider |
+  | other HTTP 4xx (404 model not found, 402, 413, …) | not retried; next provider |
+  | HTTP 400 / 422 (**invalid request**) | **fail promptly**: `LLMRequestInvalid` (`LLM_REQUEST_INVALID`), **no retry and no fallback**, since the request itself is wrong and another provider won't fix it |
+  | an HTTP 200 claiming `application/json` with a **malformed body** (truncated JSON, invalid UTF-8, an integer over Python's 4,300-digit conversion limit, absurd nesting) | not retried; next provider (`unexpected response (malformed JSON body: <ExceptionType>)`). The SDK raises `JSONDecodeError`, `UnicodeDecodeError`, a **plain `ValueError`** (for the huge integer) or `RecursionError` **raw, not as an `APIError`** (verified), so earlier drafts let them escape fallback. **They are caught at the response-parsing boundary only:** the client sends with `chat.completions.with_raw_response.create(...)` and decodes with `raw.parse()` in a separate step, and only exceptions from that step become provider failures. A caller-side error raised while building or sending the request (e.g. content that can't be serialized, a `TypeError`) still propagates unchanged and reaches no provider (regression). The exception text, which quotes the body, is not reused |
+  | a response that isn't a **valid** completion | not retried; next provider, with a sanitized reason (`unexpected response (…)`). The SDK parses **leniently**: a non-JSON body comes back as a plain *string*, and a JSON body with the wrong shape as partly filled objects (both verified). So `_parse` type-checks every field before success is reported: the first choice must be an object with a message; `content` must be text or null; `tool_calls` must be a list in which every call has a non-empty string `id`, **distinct from every other call's id in that response** (step 13 matches tool results to calls by id; duplicates were accepted before), type `function`, a non-empty string `name` and **string** `arguments`; and there must be content or at least one tool call. Earlier drafts crashed on a string choice, returned a blank success for a missing message, and accepted null ids and object-valued arguments (regressions). **Valid argument strings are kept verbatim, including ones that are not valid JSON**, because the agent loop decides what to do with them |
+  | every provider failed | `LLMUnavailable` (`LLM_UNAVAILABLE`), with one `ProviderFailure` per provider |
+
+  With the shipped settings (`max_retries 4`, base 1 s, cap 20 s), a failing provider costs at most
+  1 + 2 + 4 + 8 = 15 s of waiting, plus jitter, before the next one.
+- **What is protected in errors and logs, precisely.**
+  - **Our own output:** `LLMUnavailable`, `LLMRequestInvalid`, `LLM_CONFIG`, `ProviderFailure.reason`
+    and the `vaultkeeper.llm` logger contain only the provider name, model name, the outcome in our
+    own words, the HTTP status, attempt and retry counts, and wait seconds. **Never** an API key, the
+    request contents (messages and tools), the provider's response body, a request id, or a URL.
+    **`str(exc)` from the SDK contains the response body (verified)**, so it is never used.
+  - **The SDK's own loggers** (`openai`, `httpx2`) are silent unless someone turns them on: the client
+    configures no logging, and step 13 must not enable them by default. **With them at DEBUG**, which
+    is what `OPENAI_LOG=debug` does, SDK 3.59.0 was verified to log the HTTP method, the
+    **endpoint URL**, the status, and the provider-supplied **`x-request-id`**, on both success and
+    error responses, and **no** key, prompt or response body. A regression pins this.
+  - The endpoint URL is safe to appear there because embedded credentials are rejected. The request
+    id is **provider-controlled text**: harmless as data, but untrusted, and our logger never repeats
+    it.
+  - A test drives every failure type with a secret prompt, a secret response body and fake keys, and
+    finds none of them, nor `Bearer`, in the errors or in the captured logs (our logger and the SDK's
+    at DEBUG).
+- **Credential isolation (a real leak, found and fixed).** The SDK reads `OPENAI_ORG_ID` and
+  `OPENAI_PROJECT_ID` from the environment and adds `OpenAI-Organization`/`OpenAI-Project` headers to
+  requests for **any** base URL, Groq and Gemini included (verified). Empty strings still send the
+  headers, so the client passes the SDK's `Omit()` for both. It also always passes an explicit
+  `api_key` and `base_url`, so `OPENAI_API_KEY` and `OPENAI_BASE_URL` are never used. A test sets all
+  four variables and checks that each provider's requests carry only its own `Authorization`, go to
+  its own host, contain no other provider's key, and carry neither header.
+- **Tests (`tests/test_llm.py`, 89):** fake keys, and an `httpx2.MockTransport` per provider (via
+  `http_client_factory`), with the sleep and jitter injected, so no network and no real waiting. They
+  cover:
+  - the profile contract and the Ollama convention
+  - plain chat, and tool calls with ids, names and raw arguments
+  - retry counts (`max_retries` 0, 2 and 3) and the backoff sequence including the cap and jitter
+  - `Retry-After` within and beyond the cap
+  - each retryable failure type
+  - fallback order, auth and refusal handling, and invalid requests failing fast
+  - credential isolation, and final failure without secrets
+  - the correction pass: redirects not followed (target gets nothing; the production client disables
+    them), malformed primary, backup and Ollama URLs, every malformed-completion shape, verbatim
+    non-JSON arguments, `max_retries=1025` without overflow, `Retry-After` seconds, past, near and far
+    HTTP-dates, `inf`, `nan` and garbage, and SDK DEBUG logging
+
+    Reverting the redirect, exponent or HTTP-date fix makes the matching regressions fail (checked).
+  - the second pass: malformed JSON bodies (truncated, invalid UTF-8, and an SDK-raised
+    `UnicodeDecodeError`) fall back; an emoji-host URL is rejected by the policy check, as a primary
+    (`LLM_CONFIG`) and as a skipped backup with the primary still answering; an SDK client that can't
+    be built; duplicate tool-call ids; strict doubling up to the cap from `base=1e-18`; and no overflow
+    from `base=5e-324`. Reverting each of the four fixes makes its regressions fail (checked).
+  - the third pass: an out-of-range `Retry-After` date (normal backoff, and the primary's next attempt
+    answers), 4,301- and 4,400-digit integers and 100,000-deep nesting in a 200 body (sanitized
+    fallback), a caller-side `TypeError` that still propagates without any request, and `base=1.0`
+    with `cap=sys.float_info.max` (saturates at attempt 1025, also with jitter and over 1030 real
+    retries). Reverting each of the three fixes makes its regressions fail (checked).
+
+  Where the SDK is absent (the WSL runner), the module skips.

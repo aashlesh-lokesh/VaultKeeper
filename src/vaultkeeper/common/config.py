@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import math
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
@@ -124,8 +125,12 @@ _StrictLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _c
 # ---------------------------------------------------------------------------------------------
 
 
-def select_config_path(explicit: str | os.PathLike[str] | None = None) -> tuple[Path, str]:
-    """Return (absolute config path, human-readable description of where it came from)."""
+def select_config_path(
+    explicit: str | os.PathLike[str] | None = None, *, environ: Mapping[str, str] | None = None
+) -> tuple[Path, str]:
+    """Return (absolute config path, human-readable description of where it came from).
+    `environ` replaces os.environ for the VAULTKEEPER_CONFIG lookup (the CLI passes os.environ
+    merged with .env, without writing .env into its own process environment)."""
     if explicit is not None:
         # os.fspath honors any os.PathLike (str() would give an object repr for non-Path types);
         # fsdecode turns a bytes path into str.
@@ -133,7 +138,7 @@ def select_config_path(explicit: str | os.PathLike[str] | None = None) -> tuple[
         if value != "":
             return _resolve_selected(value, Path.cwd(), "explicit path"), "explicit path"
 
-    from_env = os.environ.get(ENV_VAR, "").strip()
+    from_env = (os.environ if environ is None else environ).get(ENV_VAR, "").strip()
     if from_env:  # an empty variable counts as unset
         source = f"{ENV_VAR} environment variable"
         return _resolve_selected(from_env, PROJECT_ROOT, source), source
@@ -159,9 +164,9 @@ def _resolve_selected(value: str, base_dir: Path, source: str) -> Path:
 # ---------------------------------------------------------------------------------------------
 
 
-def load_config(path: str | os.PathLike[str] | None = None) -> Config:
+def load_config(path: str | os.PathLike[str] | None = None, *, environ: Mapping[str, str] | None = None) -> Config:
     """Select, read, parse and validate the config. Raises ConfigError with every problem found."""
-    config_path, source = select_config_path(path)
+    config_path, source = select_config_path(path, environ=environ)
     raw = _read_yaml(config_path, source)
 
     errors: list[str] = []

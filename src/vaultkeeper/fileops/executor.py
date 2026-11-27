@@ -32,9 +32,7 @@ Process-crash recovery is NOT done here (D15 documents what an interrupted recor
 from __future__ import annotations
 
 import os
-import secrets
 import stat
-import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -45,6 +43,7 @@ from vaultkeeper.common.config import Config, is_within
 from vaultkeeper.common.errors import INVALID_ARGUMENT, VaultError
 from vaultkeeper.common.paths import NOT_FOUND, PathError, PathGuard, SafePath, is_link_stat, is_ordinary_stat
 from vaultkeeper.fileops import fsops
+from vaultkeeper.fileops.runlock import DEFAULT_TIMEOUT, RunLock, lock_path_for
 from vaultkeeper.fileops.txlog import BATCH_NOT_FOUND, BatchRecord, LazyLog, OperationRecord, TransactionLog
 
 # Whole-call errors
@@ -156,8 +155,9 @@ class _Run:
 
 
 class BatchExecutor:
-    """Runs proposed batches. One batch at a time per process (a lock); between processes the
-    compare-and-set claim in the log decides."""
+    """Runs proposed batches. The claim and the whole run happen while holding the RunLock (an OS
+    lock next to the database), so at most one run is live per log, across threads AND processes,
+    and recovery can tell a live run from an interrupted one (D16)."""
 
     def __init__(
         self,
@@ -166,6 +166,7 @@ class BatchExecutor:
         *,
         log: TransactionLog | None = None,
         log_provider: Callable[[bool], TransactionLog | None] | None = None,
+        lock_timeout: float = DEFAULT_TIMEOUT,
     ):
         self.config = config
         self.guard = guard or PathGuard.from_config(config)
@@ -173,34 +174,39 @@ class BatchExecutor:
             self._provider: Callable[[bool], TransactionLog | None] = lambda _create: log
         else:
             self._provider = log_provider or LazyLog(config).get
-        self._run_lock = threading.Lock()
+        self.lock_timeout = lock_timeout
+
+    @staticmethod
+    def run_lock(log: TransactionLog) -> RunLock:
+        return RunLock(lock_path_for(log.path))
 
     # -- the tool ----------------------------------------------------------------------------------
 
     def execute_batch(self, batch_id: Any) -> dict[str, Any]:
         if not isinstance(batch_id, str) or not batch_id.strip():
             raise VaultError(INVALID_ARGUMENT, "batch_id must be a non-empty string")
-        with self._run_lock:
-            log = self._provider(False)  # never creates a database just to say "not found"
-            if log is None:
-                raise VaultError(BATCH_NOT_FOUND, f"batch '{batch_id}' does not exist")
-            batch = log.get_batch(batch_id)
-            if batch is None:
-                raise VaultError(BATCH_NOT_FOUND, f"batch '{batch_id}' does not exist")
-            if batch.state != "proposed":
-                raise VaultError(BATCH_STATE, f"batch '{batch_id}' is {batch.state}; only a proposed batch can be executed")
-            if log.now() >= datetime.fromisoformat(batch.expires_at):
-                if not log.set_batch_state(batch_id, "proposed", "expired", error=f"expired at {batch.expires_at}"):
-                    self._raise_state(log, batch_id)  # someone else changed it first: report what it IS
-                raise VaultError(BATCH_EXPIRED, f"batch '{batch_id}' expired at {batch.expires_at}; nothing was changed. Propose it again.")
+        log = self._provider(False)  # never creates a database just to say "not found"
+        if log is None:
+            raise VaultError(BATCH_NOT_FOUND, f"batch '{batch_id}' does not exist")
+        batch = log.get_batch(batch_id)
+        if batch is None:
+            raise VaultError(BATCH_NOT_FOUND, f"batch '{batch_id}' does not exist")
+        if batch.state != "proposed":
+            raise VaultError(BATCH_STATE, f"batch '{batch_id}' is {batch.state}; only a proposed batch can be executed")
+        if log.now() >= datetime.fromisoformat(batch.expires_at):
+            if not log.set_batch_state(batch_id, "proposed", "expired", error=f"expired at {batch.expires_at}"):
+                self._raise_state(log, batch_id)  # someone else changed it first: report what it IS
+            raise VaultError(BATCH_EXPIRED, f"batch '{batch_id}' expired at {batch.expires_at}; nothing was changed. Propose it again.")
 
-            problems = self._preflight(batch)
-            if problems:
-                summary = "; ".join(f"op {p['seq']}: {p['code']}" for p in problems)
-                if not log.set_batch_state(batch_id, "proposed", "stale", error=summary):
-                    self._raise_state(log, batch_id)
-                raise BatchStale(batch_id, problems)
+        problems = self._preflight(batch)
+        if problems:
+            summary = "; ".join(f"op {p['seq']}: {p['code']}" for p in problems)
+            if not log.set_batch_state(batch_id, "proposed", "stale", error=summary):
+                self._raise_state(log, batch_id)
+            raise BatchStale(batch_id, problems)
 
+        # The claim and the whole run happen under the RunLock: a live run always holds it.
+        with self.run_lock(log).held(timeout=self.lock_timeout):
             claim = log.start_execution(batch_id)  # atomic: proposed -> executing, unless expired
             if claim == "expired":
                 raise VaultError(BATCH_EXPIRED, f"batch '{batch_id}' expired before execution started; nothing was changed")
@@ -349,6 +355,16 @@ class BatchExecutor:
             if not fsops.same_identity(mine.fp, fsops.fingerprint(path)):
                 raise _Mismatch(TRASH_UNAVAILABLE, f"the trash folder '{path.name}' is not the one this run created")
 
+    def _trash_chain_present(self, root: Path, batch_id: str, seq: int) -> None:
+        """Undo and recovery variant of the trusted chain: the trash folders' identities were not
+        recorded in the log, so the chain is trusted by position (VaultKeeper's own, PathGuard-protected
+        <trash>/<batch_id>/<seq>, with a unique batch id) and by shape: the root unchanged and every
+        level an ordinary folder, never a link."""
+        self._root_unchanged(root)
+        trash = self.guard.trash_dir(root)
+        for level in (trash, trash / batch_id, trash / batch_id / str(seq)):
+            self._ordinary_dir(level, self._lstat_or_none(level))
+
     def _trusted_trash_chain(self, root: Path, batch_id: str, seq: int, run: _Run) -> None:
         """Every level of <trash>/<batch_id>/<seq> exists as an ordinary folder, and the batch and slot
         folders are the very ones this run created. Used right before a trash move and before a trashed
@@ -444,7 +460,7 @@ class BatchExecutor:
                 self._source_unchanged(op, source)
                 fsops.rename_noreplace(source, checked.target)
             elif checked.case_only:
-                _case_only_rename(source, checked.target)
+                _case_only_rename(source, checked.target, case_temp(source, run.batch.batch_id, op.seq, "f"))
             else:
                 fsops.rename_noreplace(source, checked.target)
             applied = _Applied(op, source, checked.target, checked.source.root, checked.case_only)
@@ -566,15 +582,27 @@ class BatchExecutor:
         result["rollback"] = {"complete": complete, "reverted": reverted, "not_reverted": not_reverted}
         return result
 
-    def _reverse(self, applied: _Applied, run: _Run) -> _Outcome | None:
-        """Undo one change made by this run, after re-checking its endpoints. None on success."""
+    def _reverse(
+        self,
+        applied: _Applied,
+        run: _Run,
+        *,
+        trash_owned: bool = True,
+        departing: set[str] | None = None,
+    ) -> _Outcome | None:
+        """Undo one change, after re-checking its endpoints. None on success.
+
+        trash_owned  True during an execution rollback (this run created the trash folders and knows
+                     their identities); False for undo and recovery (trusted by position and shape).
+        departing    DRY RUN: nothing is changed; normcase keys of entries that earlier (predicted)
+                     reversals will move away, so a created folder they empty counts as removable."""
         here = applied.dst
         if not applied.verified:
             return _Outcome(UNVERIFIED, f"cannot establish that '{_posix(here)}' is the entry this run made; left in place", here)
         try:
             if applied.op.op == "mkdir":
-                return self._remove_created_dir(applied)
-            return self._move_back(applied, run)
+                return self._remove_created_dir(applied, departing=departing)
+            return self._move_back(applied, run, trash_owned=trash_owned, dry_run=departing is not None)
         except _Mismatch as exc:
             return _Outcome(exc.code, exc.message, here)
         except PathError as exc:
@@ -588,7 +616,7 @@ class BatchExecutor:
         except OSError as exc:
             return _Outcome(OS_ERROR, f"could not reverse the change at '{_posix(here)}': {exc.strerror or exc}", here)
 
-    def _remove_created_dir(self, applied: _Applied) -> _Outcome | None:
+    def _remove_created_dir(self, applied: _Applied, *, departing: set[str] | None = None) -> _Outcome | None:
         here = applied.dst
         if self._lstat_or_none(here) is None:
             return None  # the folder this run created is already gone: nothing to remove
@@ -597,6 +625,11 @@ class BatchExecutor:
             raise _Mismatch(PATH_CHANGED, f"'{_posix(here)}' now resolves to '{_posix(fresh.path)}'")
         if not fsops.same_identity(applied.identity, fsops.fingerprint(here)):
             return _Outcome(ITEM_CHANGED, f"'{_posix(here)}' is not the folder this run created; left in place", here)
+        if departing is not None:  # dry run: empty once the predicted reversals have moved their entries out?
+            staying = [e.name for e in os.scandir(here) if _key(Path(e.path)) not in departing]
+            if staying:
+                return _Outcome(DIR_NOT_EMPTY, f"'{_posix(here)}' would still contain {', '.join(sorted(staying)[:5])}", here)
+            return None
         try:
             os.rmdir(here)  # only ever succeeds on an EMPTY folder
         except OSError as exc:
@@ -605,12 +638,15 @@ class BatchExecutor:
             return _Outcome(OS_ERROR, f"could not remove '{_posix(here)}': {exc.strerror or exc}", here)
         return None
 
-    def _move_back(self, applied: _Applied, run: _Run) -> _Outcome | None:
+    def _move_back(self, applied: _Applied, run: _Run, *, trash_owned: bool = True, dry_run: bool = False) -> _Outcome | None:
         here, original = applied.dst, applied.src
         assert original is not None
         # 1. where the entry is now: still the trusted place, and still exactly the entry we moved
         if applied.op.op == "trash":
-            self._trusted_trash_chain(applied.root, run.batch.batch_id, applied.op.seq, run)
+            if trash_owned:
+                self._trusted_trash_chain(applied.root, run.batch.batch_id, applied.op.seq, run)
+            else:
+                self._trash_chain_present(applied.root, run.batch.batch_id, applied.op.seq)
             st = self._lstat_or_none(here)
             if st is None:
                 return _Outcome(ITEM_MISSING, f"'{_posix(here)}' is no longer there", here)
@@ -639,10 +675,12 @@ class BatchExecutor:
         elif target.exists:
             return _Outcome(RESTORE_TARGET_OCCUPIED, f"'{_posix(original)}' is occupied; nothing was overwritten", here)
         self._parent_exists(original, set())
+        if dry_run:
+            return None
 
         # 3. move it back (no-overwrite; the case-only path in two legs)
         if applied.case_only:
-            _case_only_rename(here, original)
+            _case_only_rename(here, original, case_temp(here, run.batch.batch_id, applied.op.seq, "r"))
         else:
             fsops.rename_noreplace(here, original)
         return None
@@ -713,11 +751,24 @@ class BatchExecutor:
         }
 
 
-def _case_only_rename(src: Path, dst: Path) -> None:
-    """Rename to a name that differs only in case, in two legs through a unique temporary name in
-    the same folder (portable, and each leg is a no-overwrite rename). If the second leg fails, the
-    first is reversed; if even that fails, _CaseStuck says where the entry is."""
-    temp = src.parent / f"{src.name}.vk-case-{secrets.token_hex(4)}.tmp"
+CASE_TEMP_PREFIX = ".vk-case-"
+
+
+def case_temp(path: Path, batch_id: str, seq: int, direction: str) -> Path:
+    """The temporary name of a case-only rename of `path`, in the same folder. It is DETERMINISTIC,
+    derived only from data the log already holds durably before the first leg (batch id, seq), so a
+    later retry can find the entry there even if recording its location failed. It is also SHORT
+    (about 40 characters) and independent of the entry's own name, so even a valid 255-character name
+    can be renamed (an earlier draft appended to the name and broke the component limit). `direction`
+    is 'f' (execute) or 'r' (rollback / undo), so the two never share a name. The first leg is a
+    no-overwrite rename: a leftover entry with this name makes it fail cleanly."""
+    return path.parent / f"{CASE_TEMP_PREFIX}{batch_id}-{seq}-{direction}.tmp"
+
+
+def _case_only_rename(src: Path, dst: Path, temp: Path) -> None:
+    """Rename to a name that differs only in case, in two legs through a temporary name in the same
+    folder (portable, and each leg is a no-overwrite rename). If the second leg fails, the first is
+    reversed; if even that fails, _CaseStuck says where the entry is."""
     fsops.rename_noreplace(src, temp)
     try:
         fsops.rename_noreplace(temp, dst)

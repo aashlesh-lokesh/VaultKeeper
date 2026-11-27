@@ -578,6 +578,7 @@ class TransactionLog:
         if new_status == "undone":
             sets.append("undone_at = ?")
             params.append(now)
+            sets.append("undo_error = NULL")  # an earlier skip reason no longer applies
         placeholders = ", ".join("?" for _ in allowed_from)
         with self._lock:
             try:
@@ -633,15 +634,22 @@ class TransactionLog:
             except sqlite3.Error as exc:
                 raise VaultError(DB_ERROR, f"could not claim batch '{batch_id}': {exc}") from exc
 
-    def record_undo_skip(self, op_id: str, reason: str) -> None:
+    def record_undo_skip(self, op_id: str, reason: str, *, actual_dst: str | None = None) -> None:
         """An undo attempt left this completed op in place (status stays 'done', so a later undo
-        can retry it); remember why."""
+        can retry it); remember why. `actual_dst` records a new location if the attempt moved the
+        entry somewhere unplanned (a case-only rename stuck at its temporary name)."""
         with self._lock:
             try:
                 with self._write():
-                    cursor = self._conn.execute(
-                        "UPDATE operations SET undo_error = ? WHERE op_id = ? AND status = 'done'", (reason, op_id)
-                    )
+                    if actual_dst is None:
+                        cursor = self._conn.execute(
+                            "UPDATE operations SET undo_error = ? WHERE op_id = ? AND status = 'done'", (reason, op_id)
+                        )
+                    else:
+                        cursor = self._conn.execute(
+                            "UPDATE operations SET undo_error = ?, actual_dst = ? WHERE op_id = ? AND status = 'done'",
+                            (reason, actual_dst, op_id),
+                        )
                     if cursor.rowcount != 1:
                         raise VaultError(OPERATION_NOT_FOUND, f"no completed operation '{op_id}'")
             except sqlite3.Error as exc:

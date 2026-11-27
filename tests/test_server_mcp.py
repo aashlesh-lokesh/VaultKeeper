@@ -26,8 +26,8 @@ from vaultkeeper.fileops.server import SERVER_NAME, build_server  # noqa: E402
 
 pytestmark = pytest.mark.anyio
 
-READ_ONLY_TOOLS = {"list_directory", "get_file_info", "search_files", "read_text_file"}
-TOOL_NAMES = READ_ONLY_TOOLS | {"propose_batch", "execute_batch"}
+READ_ONLY_TOOLS = {"list_directory", "get_file_info", "search_files", "read_text_file", "list_history"}
+TOOL_NAMES = READ_ONLY_TOOLS | {"propose_batch", "execute_batch", "undo_batch"}
 
 
 @pytest.fixture
@@ -84,13 +84,14 @@ def error_text(result) -> str:
 # --- discovery -----------------------------------------------------------------------------------
 
 
-async def test_lists_the_read_only_tools_propose_and_execute(server):
+async def test_lists_all_eight_tools(server):
     async with Client(server) as client:
         tools = {t.name: t for t in (await client.list_tools()).tools}
     assert set(tools) == TOOL_NAMES
     for name in READ_ONLY_TOOLS:
         assert tools[name].annotations.read_only_hint is True and tools[name].annotations.destructive_hint is False
-        assert "path" in tools[name].description
+        if name != "list_history":  # the file tools tell the model to reuse absolute paths
+            assert "path" in tools[name].description
     propose = tools["propose_batch"].annotations
     # it records a batch (not read-only, not idempotent) but changes no file (not destructive)
     assert propose.read_only_hint is False and propose.destructive_hint is False and propose.idempotent_hint is False
@@ -450,3 +451,42 @@ async def test_rejected_execution_over_a_real_client(server, config, root: Path)
     assert stale.count("BATCH_STALE") == 1 and "SOURCE_CHANGED" in stale and "nothing was changed" in stale
     assert tree(root) == before  # nothing moved; the edited file stays where it was
     assert typo.count("INVALID_ARGUMENT") == 1 and "'force'" in typo
+
+
+# --- undo_batch and list_history -------------------------------------------------------------------
+
+
+async def test_history_on_a_fresh_server_is_empty_and_creates_no_database(server, config):
+    async with Client(server) as client:
+        history = payload(await client.call_tool("list_history", {}))
+        bad = error_text(await client.call_tool("list_history", {"limit": 0}))
+    assert history == {"batches": [], "limit": 10}
+    assert bad.count("INVALID_ARGUMENT") == 1
+    assert not config.db_path.exists() and not config.db_path.parent.exists()
+
+
+async def test_undo_and_history_over_a_real_client(server, config, root: Path):
+    before = tree(root)
+    operations = [
+        {"op": "mkdir", "dst": "Archive"},
+        {"op": "move", "src": "Docs/report.pdf", "dst": "Archive"},
+        {"op": "trash", "src": "Photos/IMG_1.jpg"},
+    ]
+    async with Client(server) as client:
+        batch_id = payload(await client.call_tool("propose_batch", {"operations": operations}))["batch_id"]
+        payload(await client.call_tool("execute_batch", {"batch_id": batch_id}))
+        executed = tree(root)
+        preview = payload(await client.call_tool("undo_batch", {"batch_id": batch_id, "dry_run": True}))
+        assert tree(root) == executed  # the dry run changed nothing
+        undone = payload(await client.call_tool("undo_batch", {"batch_id": batch_id}))
+        again = error_text(await client.call_tool("undo_batch", {"batch_id": batch_id}))
+        history = payload(await client.call_tool("list_history", {"limit": 5}))
+        strict = await client.call_tool("undo_batch", {"batch_id": batch_id, "dry_run": "yes"})
+    assert preview["dry_run"] is True and preview["state"] == "undone" and preview["undone"] == [3, 2, 1]
+    assert undone["state"] == "undone" and undone["undone"] == preview["undone"] and undone["skipped"] == []
+    assert again.count("BATCH_STATE") == 1
+    assert [t for t in tree(root) if not t.startswith(".vaultkeeper_trash")] == [
+        t for t in before if not t.startswith(".vaultkeeper_trash")
+    ]
+    assert [(b["batch_id"], b["state"]) for b in history["batches"]] == [(batch_id, "undone")]
+    assert strict.is_error is True  # "yes" is not coerced to a bool

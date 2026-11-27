@@ -405,12 +405,14 @@ Newest phase at the bottom.
   ```
 
   This opens the Inspector UI, which spawns the server over stdio. **Tools → List Tools** shows the four
-  read-only tools plus `propose_batch` (step 8, D14) and `execute_batch` (step 9, D15); try `list_directory` with no arguments, then reuse an entry's `path` in `get_file_info`.
+  read-only tools plus `propose_batch` (step 8, D14), `execute_batch` (step 9, D15), `undo_batch` and
+  `list_history` (step 10, D16); try `list_directory` with no arguments, then reuse an entry's `path` in `get_file_info`.
   (Documented, not exercised by the automated suite; the stdio smoke test covers the same transport.)
 - **Thin adapter.** `build_server(config, ops=None, proposer=None)` builds one `ReadOnlyOps` and
   registers `list_directory`, `get_file_info`, `search_files` and `read_text_file` as closures over it,
-  plus `propose_batch` (step 8, D14) and `execute_batch` (step 9, D15) over a `BatchProposer` and a
-  `BatchExecutor` that share the same `PathGuard` and one `LazyLog`. The
+  plus `propose_batch` (step 8, D14), `execute_batch` (step 9, D15), `undo_batch` and `list_history`
+  (step 10, D16) over a `BatchProposer` and a `BatchManager` (a `BatchExecutor` subclass) that share
+  the same `PathGuard` and one `LazyLog`. The
   argument names, defaults and result dicts are `ReadOnlyOps`'s own (D11), and tests assert that every
   MCP payload equals the direct call. **Building the server opens no transaction log**: the log is
   opened lazily by the first *valid* `propose_batch` call, so starting the server, every read-only
@@ -592,7 +594,7 @@ Newest phase at the bottom.
   | `create_batch_for(build, *, ttl, summary) -> BatchRecord` | same, for operations that depend on the id (step 8: the planned trash path contains it). `build(batch_id)` runs per id attempt, so a collision rebuilds them for the new id; `expires_at = created_at + ttl` from one clock reading |
   | `set_batch_state(batch_id, expected, new, *, error=None) -> bool` | CAS a batch transition; stamps `executed_at` / `finished_at` / `undone_at` |
   | `set_operation_status(op_id, expected, new, *, actual_dst=None, result_fp=None, error=None) -> bool` | CAS an op transition and record what happened |
-  | `record_undo_skip(op_id, reason)` | note why undo left a `done` op in place |
+  | `record_undo_skip(op_id, reason, *, actual_dst=None)` | note why undo left a `done` op in place (and, if the attempt moved it somewhere unplanned, where it is now). `done → undone` clears it |
   | `now()` / `start_execution(batch_id) -> "claimed" \| "expired" \| <state>` | the log's clock; the atomic execution claim that also decides expiry (step 9, D15) |
   | `LazyLog(config).get(create=True\|False)` | one shared log per server, opened on first need; `create=False` returns `None` if no file exists |
   | `get_batch(batch_id) -> BatchRecord \| None` | batch plus operations ordered by `seq` |
@@ -789,6 +791,7 @@ Newest phase at the bottom.
   | `INVALID_ARGUMENT` | `batch_id` not a non-empty string |
   | `BATCH_NOT_FOUND` | no such batch. With no database at all it does **not** create one (`LazyLog.get(create=False)`) |
   | `BATCH_STATE` | the batch is not `proposed`: already executed, stale, expired, or another caller claimed it |
+  | `EXECUTOR_BUSY` | another run held the RunLock for longer than `lock_timeout` (D16). The batch stays `proposed` |
   | `BATCH_EXPIRED` | `now >= expires_at`. The batch becomes `expired`. If another caller changed the state first, so that the compare-and-set to `expired` loses, the call reports `BATCH_STATE` with the **actual** state instead (tested) |
   | `BATCH_STALE` | the preflight found any mismatch. The batch becomes `stale`, and every problem is listed (`BatchStale.problems`) |
 
@@ -825,7 +828,8 @@ Newest phase at the bottom.
      caller. Of two racing callers,
      **exactly one** gets `claimed` and the other gets `BATCH_STATE` (tested with two connections and a
      barrier after both preflights). One batch runs at a time per process (a lock), and SQLite plus
-     compare-and-set coordinate processes.
+     compare-and-set coordinate processes. Since step 10 the claim and the whole run also happen
+     inside the **RunLock** (D16), an OS lock that proves a run is live.
   4. **Per operation, in `seq` order:**
      - **Commit `pending → in_progress` before the filesystem call.** A test reads the status from a
        separate connection at the moment of the OS call.
@@ -864,7 +868,8 @@ Newest phase at the bottom.
   appears **after** the last check and before the OS call is refused by the primitive itself, and
   nothing is overwritten (tested by creating the file inside the rename wrapper).
 - **Windows case-only rename** (`notes.txt → Notes.txt`) uses two no-overwrite legs through a unique
-  temporary name in the same folder, `<name>.vk-case-<hex>.tmp`.
+  temporary name in the same folder, `.vk-case-<batch_id>-<seq>-f.tmp` (deterministic and short since
+  step 10, D16).
   - If leg 2 fails, leg 1 is reversed and the operation fails cleanly.
   - If that reversal also fails, the entry stays at the temporary name. The batch ends `failed`, and
     **that exact temporary path** is recorded everywhere: `rollback.not_reverted[].location`, the
@@ -958,12 +963,178 @@ Newest phase at the bottom.
 - **TOCTOU.** Between the per-operation check and the OS call, a tiny window remains (D10). The
   no-overwrite primitives close the most damaging case, a target appearing, so a race can make an
   operation fail and roll back, but never overwrite.
-- **Interrupted runs (crash recovery is NOT in step 9).** The executor never resumes or repairs an
-  earlier run.
+- **Interrupted runs.** The executor never resumes or repairs an earlier run; the explicit
+  `recover_batch` (step 10, D16) does.
   - A batch left `executing` means a process died, or the log failed, mid-run.
   - An op `in_progress` means its filesystem call **may or may not** have happened. Its `actual_dst` is
     not recorded yet; the planned `dst` says where to look.
   - Ops `done` happened, and their `actual_dst`/`result_fp` say where the entries are. Ops `pending`
     were never attempted. Ops `rolled_back`/`rollback_failed` were already handled.
-  - Such a batch cannot be executed again (`BATCH_STATE`). A later recovery step must inspect the disk
-    for the `in_progress` op, set it `done` or back to `pending`, then roll back as above.
+  - Such a batch cannot be executed again (`BATCH_STATE`). `recover_batch` (D16) inspects the disk for
+    the `in_progress` op, sets it `done`, back to `pending`, or ambiguous, then rolls back as above.
+
+### D16. Undo, history and recovery (`src/vaultkeeper/fileops/manage.py`, `runlock.py`)
+- **RunLock: telling a live run from an interrupted one.** The log alone can't distinguish "executing
+  right now" from "a process died while executing". Every mutating run (execute, undo, recovery)
+  therefore holds an **exclusive OS lock** on `<db>.run.lock`, which sits next to the database and
+  outside every root.
+  - On Windows it is `msvcrt.locking(LK_NBLCK)` on byte 0; on POSIX, `fcntl.flock(LOCK_EX|LOCK_NB)`.
+    OS locks are per handle, so a process-wide threading lock per lock path sits in front of it.
+  - The **claim and the whole run happen inside the lock**, so a live run always holds it.
+  - The OS releases the lock when its process exits, however it exits. **`executing` plus a free lock
+    can therefore only mean an interrupted run.**
+  - The lock file is never deleted, because deleting lock files reintroduces races.
+  - `execute_batch` and `undo_batch` wait up to `lock_timeout` (30 s), then fail with `EXECUTOR_BUSY`.
+    A batch refused this way stays `proposed`, so the caller can simply retry. Two racing callers for
+    one batch still end with exactly one run: the second waits, then sees `BATCH_STATE`.
+  - Recovery **never waits**: any holder means a live run, so it fails with `EXECUTOR_BUSY` and
+    touches nothing.
+  - Tests cover a live run paused mid-operation, where a second caller's recovery gets `EXECUTOR_BUSY`
+    and the run then completes. They also cover a lock held by **another process**: recovery is
+    refused until that process is killed, then succeeds.
+- **`undo_batch(batch_id, dry_run=False)`** is allowed from `done` or `partially_undone`. It also
+  accepts `undoing`, but only with the lock held, where it means an earlier undo was interrupted and
+  this call resumes it. The batch goes `done | partially_undone → undoing → undone | partially_undone`.
+  - It processes **only the operations still `done`**, in **reverse `seq`**, from the recorded
+    `actual_dst` back to `src`. It reuses Step 9's reversal code (`_reverse`, `_move_back`,
+    `_remove_created_dir`), re-checking everything immediately before acting:
+    - The current location re-resolves exactly through `resolve_source`. For a trashed entry the
+      **trash chain** is checked instead: the root unchanged, and `<trash>`, `<trash>/<batch_id>` and
+      `<seq>` each an ordinary folder, never a link.
+    - The entry matches its recorded `result_fp` **exactly**; otherwise it is skipped as `ITEM_CHANGED`.
+    - The restore target re-resolves exactly, is free (otherwise `RESTORE_TARGET_OCCUPIED`, and nothing
+      is overwritten) and has an ordinary parent folder.
+    - The move back uses `rename_noreplace`, or the two-leg case-only rename.
+    - A created folder is removed only if its identity matches and it is **empty after the later
+      operations were reversed** (otherwise `DIR_NOT_EMPTY`).
+  - **Trash ownership.** Undo can't use Step 9's "created by this run" identities, which were never
+    logged. The trash folders are trusted by **position**: VaultKeeper's own PathGuard-protected
+    `<trash>/<batch_id>/<seq>`, with a unique batch id that the preflight required to be absent. They are
+    also trusted by **shape**: ordinary folders, never links, under an unchanged root. The entry itself
+    still needs its exact recorded fingerprint. Afterwards, the restored entries' now-empty slots and
+    the batch's trash folder are removed, with `rmdir` only. `<trash>` itself stays.
+  - **Skips don't stop the undo.** A skipped operation stays `done`, with `undo_error` holding the
+    reason, and independent operations continue. The batch becomes `partially_undone`, and a later
+    undo considers only the operations still `done`, so a retry after the user clears the blocker
+    finishes the job (tested). A successful undo clears an earlier `undo_error`.
+  - **Never a final state over wrong rows.** If an operation was undone on disk but its `undone` row
+    could not be written, the batch is **not** persisted as `undone` or `partially_undone`: it stays
+    `undoing`, the result says so (`state: "undoing"` plus a warning), and `undo_batch` can simply be
+    run again. The same holds if the final batch-state write itself fails. An earlier draft persisted
+    `undone` while a row still said `done`, and a retry then got `BATCH_STATE`. A regression injects
+    that write failure, removes it, and checks that the retry repairs the row without a single rename.
+  - **A crash mid-undo is safe to retry.** If an earlier undo moved an entry back but died before
+    logging it, the entry is gone from `actual_dst` and sits at its original place with the moved
+    fingerprint (identity, size and mtime). It is recorded as undone, noted `already back at its
+    original location` (tested by crashing between the rename and the log write).
+  - **A stuck case-only undo** (both legs fail) records the temporary path in `actual_dst` through
+    `record_undo_skip(..., actual_dst=)`. The next undo retries from there (tested on Windows).
+    **Even if that record fails, the entry can still be found.** Case-only temporary names are
+    **deterministic and short**: `case_temp` gives `.vk-case-<batch_id>-<seq>-<f|r>.tmp` (`f` for
+    execute, `r` for rollback and undo), in the same folder, about 40 characters, and independent of
+    the entry's own name. So even a valid 255-character name can be renamed. An earlier draft built
+    `<name>.vk-case-...` and broke the 255-character component limit (WinError 123); a Windows
+    regression executes and undoes a case-only rename of a 244-character name. The name is built only
+    from data the log held durably *before* the first leg, so no extra write is needed before renaming.
+    On retry, if the recorded spelling is gone and the deterministic temporary path verifies (exactly
+    through PathGuard, with the recorded `result_fp`), the reversal continues from there as an
+    ordinary no-overwrite move back. This **guarded lookup is shared by undo and recovery**: recovery
+    uses it before reversing a previously completed case-only rename, and a regression covers a
+    recovery reversal stuck at the temporary name whose status write also failed, which the retry then
+    finds and restores. Each leg is a no-overwrite rename, so a leftover entry that already has the
+    name makes the first leg fail cleanly. When reconciling, recovery recognizes **this operation's**
+    temporary names (`.vk-case-<batch_id>-<seq>-*.tmp`) as "stopped at a temporary name", which is
+    ambiguous.
+- **Dry run.** `dry_run=True` runs the **same checks without the lock and without changing files or
+  the log**; a test compares a full tree snapshot and every DB row. It predicts in reverse order, and
+  everything earlier predicted reversals will take away is subtracted when judging whether a created
+  folder will be empty: entries moved back **and created folders predicted to be removed**. So with
+  `mkdir outer`, `mkdir outer/inner` and a move into `inner`, both folders are predicted removable,
+  exactly as the real undo does. An earlier draft subtracted only moved entries and wrongly predicted
+  `outer` as `DIR_NOT_EMPTY` (regression with a parity check). `state` is the
+  predicted state and `previous_state` the current one. Parity tests run the dry run and then the real
+  undo on the same disk and require identical `undone`/`skipped` lists, with and without skips. A real
+  undo re-checks everything, because the disk can change after a preview.
+- **Evidence is verified before it counts.** "Already restored" requires both endpoints to verify
+  first:
+  - the batch location is absent, checked through PathGuard, or through the trash chain for trash
+    (root unchanged, each existing level an ordinary folder)
+  - the original re-resolves **exactly** through `resolve_source`; for a case-only rename,
+    PathGuard's on-disk spelling must be exactly the original one
+
+  An entry that only *looks* restored, e.g. through a folder swapped for a link to outside, is not
+  trusted. The normal reversal then reports a skip (tested).
+- **Undo result:** `{batch_id, dry_run, state, previous_state, undone: [seq], skipped: [{seq, op,
+  code, reason, location}], operations: [{seq, op, status, src, dst, actual_dst, undo_error?, note?}],
+  warnings, log_errors}`. Errors: `BATCH_NOT_FOUND` (with no database, none is created), `BATCH_STATE`,
+  `EXECUTOR_BUSY`, `INVALID_ARGUMENT` (a non-bool `dry_run`, which is also strict over MCP).
+- **`list_history(limit=10)`** reuses `TransactionLog.list_history`: newest first (`created_at DESC`,
+  then insertion order), `limit >= 1` (`INVALID_ARGUMENT` otherwise, booleans included), capped at 1000.
+  It returns `{batches: [{batch_id, state, created_at, expires_at, executed_at, finished_at, undone_at,
+  op_count, summary, error}], limit: <applied>}`. **Without a database it returns `{batches: [], ...}`
+  and creates nothing** (tested directly and over MCP).
+- **`recover_batch(batch_id)`** is explicitly invoked, never automatic. It's exposed in Python
+  (`BatchManager.recover_batch`, plus `interrupted_batches()` to list candidates); **it is not an MCP
+  tool**, so the model can't trigger it. The CLI (step 13) may offer it. It requires state `executing`
+  and takes the RunLock **without waiting**. The one `in_progress` operation is then reconciled from
+  its stored source fingerprint and the disk:
+
+  | Evidence | Verdict | Log |
+  |---|---|---|
+  | source in place with the approved identity, size and mtime (`src_fp`, ctime ignored), destination absent: it did not run, **or** it ran and an earlier recovery already moved it back. Either way nothing is left to roll back | **did not run** | `in_progress → pending` |
+  | source absent, destination has the **moved fingerprint** (identity, size, mtime; ctime ignored because POSIX changes it on rename, verified on ext4) | **ran** | `in_progress → done`, `actual_dst`, `result_fp` = what is there now |
+  | `mkdir` target absent | did not run | `→ pending` |
+  | `mkdir` target **exists** | **ambiguous**: no result fingerprint was recorded, and anyone could have created it after the preflight saw it absent | `→ failed` (`AMBIGUOUS: …`) |
+  | case-only rename with a leftover `.vk-case-<batch_id>-<seq>-<f\|r>.tmp` (this operation's own temporary name) | **ambiguous**: stopped at an unrecorded temporary name, which is reported | `→ failed` |
+  | anything else (both endpoints present, neither present, source changed, inspection failed) | **ambiguous** | `→ failed` |
+  | an endpoint that **cannot be verified**: an ordinary path that does not re-resolve exactly through PathGuard (outside a root, a link, protected), a trash path whose chain is not ordinary folders, or a case-only folder that does not verify | **ambiguous** (`an endpoint could not be verified`) | `→ failed` |
+
+  Then every verified `done` operation, including one just reconciled as having run, is **rolled back
+  in reverse order** with the undo checks above (`done → rolled_back` or `rollback_failed`). The
+  batch's emptied trash slots are cleaned up, and the batch becomes `rolled_back`, or **`failed`** if
+  anything was ambiguous or couldn't be reversed. **Ambiguous entries are never moved or deleted.**
+  They are left in place and listed under `manual_review` with their locations.
+  - **Earlier attempts count.** If an earlier recovery persisted unresolved outcomes but its final
+    batch-state write failed, the batch is still `executing`, and the next recovery loads those
+    outcomes from the log:
+    - `rollback_failed` rows go into `rollback.not_reverted`
+    - `failed` rows marked `AMBIGUOUS` or "applied, NOT reversed" go into `manual_review`
+
+    Both are marked `earlier: true`. They keep the result incomplete and the batch `failed`, and they
+    are never forgotten into a `rolled_back` (regression: an ambiguous `mkdir`, then a failing final
+    state write, then the retry).
+  - **`rollback.complete` is `true` only if every change was reversed *and* nothing is under
+    `manual_review`**; the batch state agrees (`rolled_back` vs `failed`). An earlier draft reported
+    `complete: true` after an ambiguous `mkdir`; a regression checks this, and that the folder is kept.
+  - **Never a final state over wrong rows.** Every required row is tracked:
+    - the reconcile (`pending`, `done`, `failed`)
+    - each rollback outcome (`rolled_back`, `rollback_failed`)
+
+    If any of them can't be written, the batch **stays `executing`**, the result says so, and
+    `recover_batch` can be run again. On the retry:
+    - a reconciled "ran" whose `done` row failed is written once more before its rollback
+    - an operation already moved back is recognized through the verified already-restored check, or by
+      the "did not run" verdict, and **not moved again**
+
+    Two regressions cover a failing `rolled_back` row and a twice-failing `done` row: the first
+    recovery leaves the batch `executing` with the disk fully restored, and the retry finishes with zero
+    renames.
+  - **Why roll back** rather than finish: the user approved one run, and that run didn't complete.
+    Rolling back to the state before the batch is the predictable outcome, and the user can propose
+    again. This applies even when every operation is `done` and only the final state write was lost.
+  - Result: `{batch_id, state, executed, operations, reconciled: [{seq, op, outcome, detail,
+    locations}], manual_review: [{seq, op, reason, locations}], rollback: {complete, reverted,
+    not_reverted}, warnings, log_errors}`.
+  - Tested: an interruption **just before** and **just after** the filesystem call (both end
+    `rolled_back`, with an identical tree); an interrupted `mkdir` (ambiguous, folder kept); both
+    endpoints present (ambiguous, both kept); a case-only rename stopped at its temporary name
+    (Windows); a live run (refused); a lock held by another process (refused, then allowed once that
+    process dies).
+- **Recovery limits.**
+  - Recovery reconciles at most the one `in_progress` operation; a correctly written run has no more.
+  - It can only prove "ran" or "did not run" from metadata. An impostor that reuses the inode and copies
+    size and mtime is the D15 residual.
+  - An interrupted **undo** (state `undoing`) is resumed by `undo_batch`, not by `recover_batch`.
+  - A batch left `executing` because the *log* failed while the process lived (D15) is also handled by
+    recovery once that run has returned.
+  - Trash slots created right before a crash are removed only if empty.

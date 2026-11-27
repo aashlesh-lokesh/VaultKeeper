@@ -4,8 +4,8 @@ Launch:  vaultkeeper-fileops [--config PATH]
          (config selection: --config, then VAULTKEEPER_CONFIG, then config/config.yaml; see D8)
 
 stdout carries the MCP protocol and nothing else. This module never prints; the SDK logs to stderr.
-The tools are a thin adapter over ReadOnlyOps, BatchProposer and BatchExecutor: same argument
-names, defaults and result dicts. The transaction log is shared and opened lazily (LazyLog): a valid
+The tools are a thin adapter over ReadOnlyOps, BatchProposer and BatchManager (execute, undo,
+history): same argument names, defaults and result dicts. The transaction log is shared and opened lazily (LazyLog): a valid
 propose_batch creates it; execute_batch only opens an existing one. Starting the server or using the
 read-only tools creates no database.
 """
@@ -26,7 +26,7 @@ from pydantic import BaseModel, Field
 from vaultkeeper.common.config import Config, ConfigError, load_config
 from vaultkeeper.common.errors import VaultError
 from vaultkeeper.fileops.batch import BatchProposer
-from vaultkeeper.fileops.executor import BatchExecutor
+from vaultkeeper.fileops.manage import BatchManager
 from vaultkeeper.fileops.readonly import ReadOnlyOps
 from vaultkeeper.fileops.txlog import LazyLog
 
@@ -45,6 +45,8 @@ READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempot
 PROPOSE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False)
 # execute_batch is THE mutation: it moves, renames, creates and trashes entries.
 EXECUTE = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=False)
+# undo_batch also moves entries (back); with dry_run it changes nothing, but the annotation describes the tool.
+UNDO = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=False)
 
 
 def _operations_schema(max_ops: int) -> dict[str, Any]:
@@ -90,6 +92,8 @@ OptionalInt = Annotated[int | None, Field(strict=True)]
 # not by pydantic, so the SDK only checks "a list of JSON objects" here.
 OperationsArg = Annotated[list[dict[str, Any]], Field(strict=True, description="Operations in execution order.")]
 BatchIdArg = Annotated[str, Field(strict=True, description="The batch_id returned by propose_batch.")]
+DryRunArg = Annotated[bool, Field(strict=True, description="Only predict what undo would do; change nothing.")]
+LimitArg = Annotated[int, Field(strict=True, description="How many batches, newest first (capped at 1000).")]
 
 
 def _call(fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
@@ -186,14 +190,14 @@ def build_server(
     config: Config,
     ops: ReadOnlyOps | None = None,
     proposer: BatchProposer | None = None,
-    executor: BatchExecutor | None = None,
+    executor: BatchManager | None = None,
 ) -> MCPServer:
     """Create the server for `config`. Tests pass their own Config (and optionally the services).
     Nothing here opens the transaction log; the proposer and executor share one LazyLog."""
     ops = ops or ReadOnlyOps(config)
     log = LazyLog(config)
     proposer = proposer or BatchProposer(config, ops.guard, log_factory=lambda: log.get(True))
-    executor = executor or BatchExecutor(config, ops.guard, log_provider=log.get)
+    executor = executor or BatchManager(config, ops.guard, log_provider=log.get)
     allowed_arguments: dict[str, frozenset[str]] = {}
     server = MCPServer(
         SERVER_NAME,
@@ -308,12 +312,35 @@ def build_server(
     def execute_batch(batch_id: BatchIdArg) -> dict[str, Any]:
         return _call(executor.execute_batch, batch_id)
 
+    @server.tool(
+        annotations=UNDO,
+        description=(
+            "Undo an executed batch: completed operations are reversed newest first, each moved back from "
+            "where it went to where it was. Call with dry_run=true first to preview, and only undo for real "
+            "after the user approves. Entries that changed, went missing, or whose original place is now "
+            "occupied are SKIPPED with a reason (nothing is ever overwritten); the rest are still undone. "
+            "'state' is 'undone' or 'partially_undone'; a partially undone batch can be undone again later."
+        ),
+    )
+    def undo_batch(batch_id: BatchIdArg, dry_run: DryRunArg = False) -> dict[str, Any]:
+        return _call(executor.undo_batch, batch_id, dry_run)
+
+    @server.tool(
+        annotations=READ_ONLY,
+        description="List recent batches, newest first: batch_id, state, timestamps, op_count and summary.",
+    )
+    def list_history(limit: LimitArg = 10) -> dict[str, Any]:
+        return _call(executor.list_history, limit)
+
     # The advertised item schema (with the configured maxItems) is attached at tools/list time by
     # StrictArgumentsMiddleware, because annotations are evaluated at module scope (PEP 563).
 
     # Accepted argument names come straight from each tool function's signature, so the
     # middleware's rule can never drift from the registered schema.
-    for fn in (list_directory, get_file_info, search_files, read_text_file, propose_batch, execute_batch):
+    for fn in (
+        list_directory, get_file_info, search_files, read_text_file,
+        propose_batch, execute_batch, undo_batch, list_history,
+    ):
         allowed_arguments[fn.__name__] = frozenset(inspect.signature(fn).parameters)
     return server
 

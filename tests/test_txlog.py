@@ -835,3 +835,56 @@ def test_batches_with_non_utc_clock_are_stored_in_utc(db_path: Path):
         batch = log.create_batch(sample_ops(), expires_at=clock() + timedelta(minutes=15), summary="s")
     assert batch.batch_id.startswith("20261126-100000-")  # 15:30 IST == 10:00 UTC
     assert batch.created_at == "2026-11-26T10:00:00.000000+00:00"
+
+
+# --- execution claim (step 9) ---------------------------------------------------------------------------
+
+
+def test_start_execution_claims_a_proposed_unexpired_batch_once(log: TransactionLog, clock: Clock):
+    batch = new_batch(log, clock)  # expires 10:15
+    clock.advance(60)
+    assert log.start_execution(batch.batch_id) == "claimed"
+    stored = log.get_batch(batch.batch_id)
+    assert stored.state == "executing" and stored.executed_at == "2026-11-26T10:01:00.000000+00:00"
+    assert log.start_execution(batch.batch_id) == "executing"  # a second caller just sees the state
+
+
+def test_start_execution_decides_expiry_atomically(log: TransactionLog, clock: Clock):
+    batch = new_batch(log, clock)
+    clock.advance(15 * 60)  # exactly expires_at counts as expired
+    assert log.start_execution(batch.batch_id) == "expired"
+    stored = log.get_batch(batch.batch_id)
+    assert stored.state == "expired" and stored.executed_at is None and "expired at" in stored.error
+
+
+def test_start_execution_unknown_batch(log: TransactionLog):
+    assert code(log.start_execution, "20260101-000000-abcd") == tx.BATCH_NOT_FOUND
+
+
+def test_lazy_log_opens_only_when_needed(tmp_path: Path):
+    root = tmp_path / "root"
+    root.mkdir()
+    db = tmp_path / "data" / "vk.db"
+    lazy = tx.LazyLog(Config(config_path=tmp_path / "c.yaml", allowed_roots=(root,), db_path=db))
+    assert lazy.get(create=False) is None and not db.exists() and not db.parent.exists()
+    first = lazy.get(create=True)
+    assert db.exists() and lazy.opened and lazy.get(create=False) is first  # one shared connection
+    lazy.close()
+    assert not lazy.opened
+
+
+def test_start_execution_reads_the_clock_after_getting_the_write_lock(log: TransactionLog, clock: Clock, monkeypatch):
+    """Deterministic stand-in for 'the claim waited for another writer': time advances while
+    BEGIN IMMEDIATE is acquiring the lock. That waiting time must count toward expiry."""
+    batch = new_batch(log, clock)  # expires 10:15
+    clock.advance(14 * 60)  # 10:14, still valid when the call starts
+
+    def hook(real, sql, args):
+        result = real.execute(sql, *args)
+        if sql.startswith("BEGIN IMMEDIATE"):
+            clock.advance(2 * 60)  # 10:16 by the time the write lock is ours
+        return result
+
+    monkeypatch.setattr(log, "_conn", InterceptingConnection(log._conn, hook))
+    assert log.start_execution(batch.batch_id) == "expired"
+    assert log.get_batch(batch.batch_id).state == "expired"

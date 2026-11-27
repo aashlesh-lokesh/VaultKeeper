@@ -27,7 +27,7 @@ from vaultkeeper.fileops.server import SERVER_NAME, build_server  # noqa: E402
 pytestmark = pytest.mark.anyio
 
 READ_ONLY_TOOLS = {"list_directory", "get_file_info", "search_files", "read_text_file"}
-TOOL_NAMES = READ_ONLY_TOOLS | {"propose_batch"}
+TOOL_NAMES = READ_ONLY_TOOLS | {"propose_batch", "execute_batch"}
 
 
 @pytest.fixture
@@ -84,7 +84,7 @@ def error_text(result) -> str:
 # --- discovery -----------------------------------------------------------------------------------
 
 
-async def test_lists_the_four_read_only_tools_and_propose_batch(server):
+async def test_lists_the_read_only_tools_propose_and_execute(server):
     async with Client(server) as client:
         tools = {t.name: t for t in (await client.list_tools()).tools}
     assert set(tools) == TOOL_NAMES
@@ -95,6 +95,11 @@ async def test_lists_the_four_read_only_tools_and_propose_batch(server):
     # it records a batch (not read-only, not idempotent) but changes no file (not destructive)
     assert propose.read_only_hint is False and propose.destructive_hint is False and propose.idempotent_hint is False
     assert "WITHOUT executing" in tools["propose_batch"].description
+    execute = tools["execute_batch"]
+    # THE mutation: clients must treat it as destructive and get the user's approval first
+    assert execute.annotations.read_only_hint is False and execute.annotations.destructive_hint is True
+    assert execute.annotations.idempotent_hint is False and "approved" in execute.description
+    assert execute.input_schema["required"] == ["batch_id"] and execute.input_schema["additionalProperties"] is False
 
 
 async def test_input_schemas_preserve_names_types_and_defaults(server):
@@ -414,3 +419,34 @@ async def test_propose_batch_arguments_are_strict(server, config, args):
         result = await client.call_tool("propose_batch", args)
     assert result.is_error is True
     assert not config.db_path.exists()
+
+
+# --- execute_batch -----------------------------------------------------------------------------------
+
+
+async def test_execution_over_a_real_client(server, config, root: Path):
+    operations = [{"op": "mkdir", "dst": "Archive"}, {"op": "move", "src": "Docs/report.pdf", "dst": "Archive"}]
+    async with Client(server) as client:
+        batch_id = payload(await client.call_tool("propose_batch", {"operations": operations}))["batch_id"]
+        result = payload(await client.call_tool("execute_batch", {"batch_id": batch_id}))
+        again = error_text(await client.call_tool("execute_batch", {"batch_id": batch_id}))
+    assert result["state"] == "done" and result["executed"] == [1, 2]
+    assert (root / "Archive" / "report.pdf").read_bytes() == b"p" * 100 and not (root / "Docs" / "report.pdf").exists()
+    assert again.count("BATCH_STATE") == 1 and "is done" in again
+
+
+async def test_rejected_execution_over_a_real_client(server, config, root: Path):
+    async with Client(server) as client:
+        unknown = error_text(await client.call_tool("execute_batch", {"batch_id": "20260101-000000-abcd"}))
+        assert not config.db_path.exists()  # executing an unknown batch never creates the log
+        batch_id = payload(
+            await client.call_tool("propose_batch", {"operations": [{"op": "trash", "src": "Docs/notes.txt"}]})
+        )["batch_id"]
+        before = tree(root)
+        (root / "Docs" / "notes.txt").write_text("edited after the proposal", encoding="utf-8")
+        stale = error_text(await client.call_tool("execute_batch", {"batch_id": batch_id}))
+        typo = error_text(await client.call_tool("execute_batch", {"batch_id": batch_id, "force": True}))
+    assert unknown.count("BATCH_NOT_FOUND") == 1
+    assert stale.count("BATCH_STALE") == 1 and "SOURCE_CHANGED" in stale and "nothing was changed" in stale
+    assert tree(root) == before  # nothing moved; the edited file stays where it was
+    assert typo.count("INVALID_ARGUMENT") == 1 and "'force'" in typo

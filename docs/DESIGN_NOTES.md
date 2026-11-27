@@ -405,15 +405,17 @@ Newest phase at the bottom.
   ```
 
   This opens the Inspector UI, which spawns the server over stdio. **Tools → List Tools** shows the four
-  read-only tools and, since step 8, `propose_batch` (D14); try `list_directory` with no arguments, then reuse an entry's `path` in `get_file_info`.
+  read-only tools plus `propose_batch` (step 8, D14) and `execute_batch` (step 9, D15); try `list_directory` with no arguments, then reuse an entry's `path` in `get_file_info`.
   (Documented, not exercised by the automated suite; the stdio smoke test covers the same transport.)
 - **Thin adapter.** `build_server(config, ops=None, proposer=None)` builds one `ReadOnlyOps` and
   registers `list_directory`, `get_file_info`, `search_files` and `read_text_file` as closures over it,
-  plus `propose_batch` over a `BatchProposer` that shares the same `PathGuard` (step 8, D14). The
+  plus `propose_batch` (step 8, D14) and `execute_batch` (step 9, D15) over a `BatchProposer` and a
+  `BatchExecutor` that share the same `PathGuard` and one `LazyLog`. The
   argument names, defaults and result dicts are `ReadOnlyOps`'s own (D11), and tests assert that every
   MCP payload equals the direct call. **Building the server opens no transaction log**: the log is
   opened lazily by the first *valid* `propose_batch` call, so starting the server, every read-only
-  call and every rejected proposal create no database (tested over the real client). Tests inject a temporary `Config`, so no test reads the real
+  call and every rejected proposal create no database (tested over the real client). `execute_batch`
+  only opens an *existing* log, so executing an unknown batch creates none either. Tests inject a temporary `Config`, so no test reads the real
   sandbox. The server does **not** load `.env` and does **not** require provider credentials: nothing in
   it reads an API key. That does not mean its process can never *contain* keys: like any child process,
   it inherits whatever environment variables its launcher has (an MCP client, the CLI agent, a shell
@@ -591,6 +593,8 @@ Newest phase at the bottom.
   | `set_batch_state(batch_id, expected, new, *, error=None) -> bool` | CAS a batch transition; stamps `executed_at` / `finished_at` / `undone_at` |
   | `set_operation_status(op_id, expected, new, *, actual_dst=None, result_fp=None, error=None) -> bool` | CAS an op transition and record what happened |
   | `record_undo_skip(op_id, reason)` | note why undo left a `done` op in place |
+  | `now()` / `start_execution(batch_id) -> "claimed" \| "expired" \| <state>` | the log's clock; the atomic execution claim that also decides expiry (step 9, D15) |
+  | `LazyLog(config).get(create=True\|False)` | one shared log per server, opened on first need; `create=False` returns `None` if no file exists |
   | `get_batch(batch_id) -> BatchRecord \| None` | batch plus operations ordered by `seq` |
   | `list_history(limit=10) -> list[BatchSummary]` | newest first, without operations; `limit >= 1`, capped at 1000 |
 
@@ -713,7 +717,9 @@ Newest phase at the bottom.
   - canonical `src` / `dst`
   - for `trash`, `dst` is the planned trash path, which contains the generated `batch_id`
   - `expires_at = created_at + limits.proposal_ttl_minutes`
-  - a source fingerprint `{type, mtime_ns, dev, ino}`, plus `size` for files, taken with `lstat`
+  - a source fingerprint `{type, mtime_ns, dev, ino}`, plus `size` for files and `ctime_ns` on POSIX
+    (added in step 9, D15), taken with `lstat` by `fsops.fingerprint`, the same function the executor
+    compares with
 
   The log is opened **lazily**, on the first valid proposal (`TransactionLog.from_config`, which re-checks
   that the database is outside every root). A rejected proposal therefore never creates a database or a
@@ -771,3 +777,193 @@ Newest phase at the bottom.
      as at propose time (`lstat`, absent or an ordinary folder, never a link). Then create
      `<trash>/<batch_id>/<seq>/` without `exist_ok`, checking each level the same way, and record
      `actual_dst` for where the entry really went.
+
+### D15. `execute_batch` (`src/vaultkeeper/fileops/executor.py`, `fsops.py`)
+- **Contract.** `execute_batch(batch_id)` runs one stored proposal. Over MCP it is the mutation tool
+  (`destructive_hint=True`, not idempotent), and its description says to call it only after the user has
+  approved that exact batch. In Phase 1 that approval is enforced by the CLI (step 13), not by the
+  server. Whole-call errors leave the filesystem untouched:
+
+  | Error | When |
+  |---|---|
+  | `INVALID_ARGUMENT` | `batch_id` not a non-empty string |
+  | `BATCH_NOT_FOUND` | no such batch. With no database at all it does **not** create one (`LazyLog.get(create=False)`) |
+  | `BATCH_STATE` | the batch is not `proposed`: already executed, stale, expired, or another caller claimed it |
+  | `BATCH_EXPIRED` | `now >= expires_at`. The batch becomes `expired`. If another caller changed the state first, so that the compare-and-set to `expired` loses, the call reports `BATCH_STATE` with the **actual** state instead (tested) |
+  | `BATCH_STALE` | the preflight found any mismatch. The batch becomes `stale`, and every problem is listed (`BatchStale.problems`) |
+
+  Once execution has started, the call **returns** a result rather than raising:
+  - `state`: `done`, `rolled_back` or `failed`
+  - `executed`: the seqs that are done
+  - `operations`: per op `{seq, op, status, src, dst, actual_dst, error?}`, taken from the executor's own
+    records and not re-read from the log
+  - `warnings` and `log_errors`
+  - after a failure, also `failed_op {seq, op, code, message}` and
+    `rollback {complete, reverted: [seq], not_reverted: [{seq, code, reason, location}]}`
+- **Order of events**
+  1. Load the batch, check its state and check expiry (the first, cheap check).
+  2. **Preflight the whole batch** before touching anything. Each operation goes through the same
+     check used later per operation (`_check`):
+     - **Source:** `resolve_source(src)` must give **exactly** the stored canonical string (no
+       swapped junction, no case drift). It must still be an ordinary entry, not a link, and its
+       fingerprint must **equal** `src_fp`.
+     - **Target:** `resolve_destination(dst)` must give exactly the stored string. It must not exist,
+       except for a case-only rename, where the occupant must be the source itself (exact canonical
+       spelling, D14).
+     - **Parent:** an ordinary folder on disk, or an earlier `mkdir` of this batch.
+     - **Trash:** the expected trash path is recomputed and must equal the stored `dst`. The trash chain
+       is checked (below), and the batch's trash folder must not exist yet.
+
+     Any mismatch makes the batch `stale`, compare-and-set from `proposed`, with nothing touched.
+  3. **Claim.** `TransactionLog.start_execution` runs one `BEGIN IMMEDIATE` transaction: if
+     `proposed` and `expires_at > now`, the batch becomes `executing`; if `proposed` but past expiry,
+     it becomes `expired`; otherwise it reports the current state unchanged. **The clock is read
+     after `BEGIN IMMEDIATE` holds the write lock**, so time spent waiting for another writer counts.
+     An earlier draft read it before waiting and could claim a batch that expired during the wait. A
+     deterministic regression advances the clock inside `BEGIN IMMEDIATE` and expects `expired`.
+     Expiry and the claim cannot be separated, by time passing after the preflight or by another
+     caller. Of two racing callers,
+     **exactly one** gets `claimed` and the other gets `BATCH_STATE` (tested with two connections and a
+     barrier after both preflights). One batch runs at a time per process (a lock), and SQLite plus
+     compare-and-set coordinate processes.
+  4. **Per operation, in `seq` order:**
+     - **Commit `pending → in_progress` before the filesystem call.** A test reads the status from a
+       separate connection at the moment of the OS call.
+     - **Run `_check` again against the live disk** and act only on the fresh `SafePath`.
+       Changes between the preflight and this operation, such as a late conflict or a swapped link,
+       are caught here.
+     - **Mutate** with a no-overwrite primitive (below).
+     - **Record the change in memory before any further step**, so that a failure in a later step,
+       including the log write, still gets this change rolled back.
+     - **Prove the result before recording success.** Take the fingerprint at the destination; for a
+       move it must have the source's identity (`dev`/`ino`/type), and for a `mkdir` it must be a
+       folder. If it can't be taken or doesn't match, the operation **fails** with
+       `RESULT_UNVERIFIED` and is rolled back like any applied change. An earlier draft returned
+       `done` with `result_fp = NULL` when the post-`mkdir` inspection failed.
+     - Commit `in_progress → done` with `actual_dst` and the verified `result_fp`.
+  5. All done: `executing → done`. Anything failed: roll back (below).
+- **No-overwrite primitives (`fsops`)**
+
+  | Platform | `rename_noreplace` | Notes |
+  |---|---|---|
+  | Windows | `os.rename`, which is `MoveFileExW(src, dst, 0)` | No `REPLACE_EXISTING`: fails if `dst` exists, even an empty folder. No `COPY_ALLOWED`: never copies across volumes |
+  | Linux | `renameat2(AT_FDCWD, src, AT_FDCWD, dst, RENAME_NOREPLACE)` via ctypes | Plain `os.rename` would **replace** an existing file there. `EEXIST` becomes `FileExistsError` |
+  | macOS | `renamex_np(src, dst, RENAME_EXCL)` | Same guarantee |
+  | Anything else (no such call, or the filesystem rejects the flag with `EINVAL`/`ENOSYS`/`ENOTSUP`) | **refused**: `fsops.NoAtomicRename`, and the operation fails with `UNSUPPORTED_OPERATION` | Nothing was changed |
+
+  **There is no `link` + `unlink` fallback.** An earlier draft had one, but if `unlink` failed both
+  names remained: a partial change the executor had no way to record or reverse. `mkdir_new` is
+  `os.mkdir` without `exist_ok`. `fsops.NOREPLACE_PRIMITIVE` names the primitive in use, or is `None`
+  when none exists. Then the **preflight** marks every move, rename and trash `UNSUPPORTED_OPERATION`,
+  so the batch goes stale before anything runs. Tests cover:
+  - the atomic primitive is used on Windows and Linux
+  - an existing file and an existing *empty* folder are both refused
+  - with no primitive, or with a filesystem that returns `EINVAL` for the flag, the rename is refused
+    and both names stay as they were
+  - preflight and mid-run behavior when no primitive is available A target that
+  appears **after** the last check and before the OS call is refused by the primitive itself, and
+  nothing is overwritten (tested by creating the file inside the rename wrapper).
+- **Windows case-only rename** (`notes.txt → Notes.txt`) uses two no-overwrite legs through a unique
+  temporary name in the same folder, `<name>.vk-case-<hex>.tmp`.
+  - If leg 2 fails, leg 1 is reversed and the operation fails cleanly.
+  - If that reversal also fails, the entry stays at the temporary name. The batch ends `failed`, and
+    **that exact temporary path** is recorded everywhere: `rollback.not_reverted[].location`, the
+    operation's `actual_dst` in the result, and `actual_dst` in the log.
+  - Rolling back a completed case-only rename uses the same two legs in reverse. It first checks that
+    the original name still resolves to *this* entry. If the reverse rename gets stuck, the temporary
+    path is again what the response and the log record. An earlier draft recorded the old path. Both
+    cases are tested against the response and the stored row.
+
+  All three cases are tested (Windows only).
+- **Trash.** Before the move, the **trusted trash chain** is checked:
+  - the root's strict `realpath` is still the root itself, so no ancestor was swapped for a link
+  - `<root>/<trash>` and `<trash>/<batch_id>` are each absent or an ordinary folder, checked with
+    `lstat` and never followed; the batch folder is accepted only if this run created it
+  - the slot `<trash>/<batch_id>/<seq>` does not exist
+
+  Missing levels are created with `mkdir_new`, and **each parent is validated right before the next
+  level is created inside it**: an ordinary folder, never a link, and for the batch folder the one this
+  run created. A level swapped for a link straight after it was created is caught before anything is
+  created through it (tested). Each new level is remembered with its fingerprint. One that can't be
+  inspected fails the operation (`RESULT_UNVERIFIED`) and is never removed later. The **whole
+  chain is checked again** right before the move: every level must be an ordinary folder, and the batch
+  and slot folders must have the identity this run created. The entry is then moved in with
+  `rename_noreplace`, so it is **preserved**, never deleted, and `actual_dst` records where it went.
+  **The source is re-checked as well, after the slot exists and immediately before the move**: it must
+  re-resolve through `resolve_source` to exactly the approved canonical path and still match the full
+  approved fingerprint. Creating the slot takes time, and an edit or swap in that window must stop the
+  trash rather than move a different entry into it. A regression edits the source while the slot is
+  being created and gets `SOURCE_CHANGED`: the edited file stays in place, earlier operations are
+  rolled back, and the empty trash folders this run made are removed.
+- **Rollback** (any failure after the claim) reverses the in-memory list of applied changes in
+  **reverse order**. Each change:
+  - A change that happened but never reached the log is first recorded as `done`, if the log
+    allows it.
+  - **Fresh path checks on both endpoints first.**
+    - The current location is re-resolved with `resolve_source` and must give **exactly** the recorded
+      path; it is not a link, it is inside a root, and it is not protected.
+    - A trashed entry is checked through the **trusted trash chain** instead, because PathGuard
+      protects the trash: the root is unchanged, every level is an ordinary folder, and the batch and
+      slot folders are this run's.
+    - The restore target is re-resolved with `resolve_destination`: it must give exactly the original
+      path, still free, with an ordinary parent folder.
+
+    A failed check reports that operation as not reverted, with the code (e.g. `PATH_OUTSIDE_ROOTS` when
+    the original folder was swapped for a link to outside, or `TRASH_UNAVAILABLE`), and **the earlier
+    reversals are still attempted** (tested).
+  - **The item is verified before it is moved back.** A moved entry must **exactly** match its
+    verified post-move fingerprint, otherwise `ITEM_CHANGED`. An impostor with the same name is left
+    where it is, not moved to the original path (tested). A created folder must keep its identity
+    (`dev`/`ino`/type); its mtime legitimately changed when this run moved entries into it. **An
+    applied change whose result could not be verified is never reversed blindly.** It is left in place
+    and reported as `UNVERIFIED`, with its location.
+  - **An occupied restore target is refused** (`RESTORE_TARGET_OCCUPIED`) and nothing is overwritten.
+    The primitive also refuses a target that appears at the last moment.
+  - A folder this run created is re-checked with `resolve_source` (a folder swapped for a link is
+    `SYMLINK_NOT_SUPPORTED` and stays, together with whatever it points to; tested), and then removed
+    with `os.rmdir`, which only succeeds on an **empty** folder.
+    A non-empty one is `DIR_NOT_EMPTY`, and its contents stay. A created folder that is already gone
+    counts as reverted.
+  - Trash folders this run created are removed afterwards, deepest first. Each one is removed only
+    if the root is unchanged, every level from `<trash>` down is an ordinary folder, it has the identity
+    recorded at creation, and it is empty. A folder that could not be inspected when it was created
+    cannot be proven to be this run's, so it is **left in place with a warning** (tested). A leftover
+    trash folder is a warning, not an incomplete rollback.
+  - In the log, a reverted op goes `done → rolled_back` and a refused one `done → rollback_failed` with
+    the reason. The op that failed goes `in_progress → failed`, ops never reached stay `pending`, and the
+    batch becomes `rolled_back` if everything was reversed, otherwise `failed` (manual attention). The
+    result's `rollback.not_reverted` says, per operation, **why** and **where the entry is now**.
+- **A failure between a filesystem change and its log update** (the change happened, the `done` write
+  failed) is covered by the in-memory record. The change is reversed like any other, and its status is
+  repaired if the log comes back. Two tests cover this:
+  - a single failing write: the result is fully `rolled_back` and the tree is identical
+  - a log that stays broken: the filesystem is still restored, and the result says so in `log_errors`
+
+  The result is built from the executor's own records, so it is honest even when the log is not. In
+  that second case the log may still say `executing`.
+- **Fingerprints and what "stale" can and cannot see.**
+  - The fingerprint is `{type, mtime_ns, dev, ino}`, plus `size` for files, plus **`ctime_ns` on POSIX**.
+  - **Why `ctime_ns`:** WSL showed that ext4 **reuses a freed inode number at once**, so a file deleted
+    and recreated with the same size, with its mtime copied back by `utime`, kept the same
+    `dev/ino/size/mtime`. `ctime` is set by the kernel and cannot be forged with `utime`.
+  - **Why not on Windows:** there `st_ctime` is the creation time, which NTFS *tunneling* can carry over
+    to a recreated file. NTFS file IDs are not reused immediately.
+  - **A folder's changed `mtime_ns` makes the batch stale** (the Step 8 decision). It changes when a
+    *direct* child is added, removed or renamed. It **cannot** see changes deeper in the subtree: a file
+    edited two levels down, or any change inside a subfolder, leaves the top folder's own `mtime_ns`
+    alone. A test documents this limit.
+  - **Residual:** a replacement that reuses the inode number and copies size and mtime, and on POSIX
+    lands within the same kernel timestamp tick, is not detectable by metadata alone. Locally, with
+    one user, that is accepted.
+- **TOCTOU.** Between the per-operation check and the OS call, a tiny window remains (D10). The
+  no-overwrite primitives close the most damaging case, a target appearing, so a race can make an
+  operation fail and roll back, but never overwrite.
+- **Interrupted runs (crash recovery is NOT in step 9).** The executor never resumes or repairs an
+  earlier run.
+  - A batch left `executing` means a process died, or the log failed, mid-run.
+  - An op `in_progress` means its filesystem call **may or may not** have happened. Its `actual_dst` is
+    not recorded yet; the planned `dst` says where to look.
+  - Ops `done` happened, and their `actual_dst`/`result_fp` say where the entries are. Ops `pending`
+    were never attempted. Ops `rolled_back`/`rollback_failed` were already handled.
+  - Such a batch cannot be executed again (`BATCH_STATE`). A later recovery step must inspect the disk
+    for the `in_progress` op, set it `done` or back to `pending`, then roll back as above.

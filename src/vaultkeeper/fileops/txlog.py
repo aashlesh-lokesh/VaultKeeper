@@ -592,6 +592,47 @@ class TransactionLog:
             except sqlite3.Error as exc:
                 raise VaultError(DB_ERROR, f"could not update operation '{op_id}': {exc}") from exc
 
+    def now(self) -> datetime:
+        """The log's clock (injectable in tests); the executor uses it for expiry decisions."""
+        return self._clock()
+
+    def start_execution(self, batch_id: str) -> str:
+        """Claim a batch for execution in ONE write transaction, so the expiry decision and the
+        claim cannot be separated by another caller or by time passing:
+
+          'claimed'  it was 'proposed' and not expired: it is now 'executing' (executed_at stamped)
+          'expired'  it was 'proposed' but past expires_at: it is now 'expired'
+          <state>    it was not 'proposed' (e.g. another caller already claimed it): unchanged
+
+        Raises BATCH_NOT_FOUND if there is no such batch. The clock is read AFTER BEGIN IMMEDIATE
+        has the write lock: time spent waiting for another writer must count toward expiry."""
+        with self._lock:
+            try:
+                with self._write():
+                    now = _iso(self._clock())  # under the lock, not before waiting for it
+                    row = self._conn.execute(
+                        "SELECT state, expires_at FROM batches WHERE batch_id = ?", (batch_id,)
+                    ).fetchone()
+                    if row is None:
+                        raise VaultError(BATCH_NOT_FOUND, f"batch '{batch_id}' does not exist")
+                    state, expires_at = row
+                    if state != "proposed":
+                        return state
+                    if expires_at <= now:  # fixed-width UTC ISO strings: text order == time order
+                        self._conn.execute(
+                            "UPDATE batches SET state = 'expired', error = ? WHERE batch_id = ? AND state = 'proposed'",
+                            (f"expired at {expires_at} before execution started", batch_id),
+                        )
+                        return "expired"
+                    self._conn.execute(
+                        "UPDATE batches SET state = 'executing', executed_at = ?, error = NULL"
+                        " WHERE batch_id = ? AND state = 'proposed'",
+                        (now, batch_id),
+                    )
+                    return "claimed"
+            except sqlite3.Error as exc:
+                raise VaultError(DB_ERROR, f"could not claim batch '{batch_id}': {exc}") from exc
+
     def record_undo_skip(self, op_id: str, reason: str) -> None:
         """An undo attempt left this completed op in place (status stays 'done', so a later undo
         can retry it); remember why."""
@@ -653,3 +694,36 @@ _BATCH_COLUMNS = "batch_id, state, created_at, expires_at, executed_at, finished
 _OP_COLUMNS = (
     "op_id, batch_id, seq, op, src, dst, actual_dst, src_fp, result_fp, status, error, undo_error, executed_at, undone_at"
 )
+
+
+class LazyLog:
+    """One shared TransactionLog for a server process, opened on first need.
+
+    get(create=True)   open (creating the file if needed) - used by a VALID proposal
+    get(create=False)  open only if the file already exists, else None - used by execution, so
+                       executing an unknown batch never creates a database
+    from_config re-checks at open time that the log is outside every allowed root (D5)."""
+
+    def __init__(self, config: Config, opener: Callable[..., TransactionLog] | None = None):
+        self._config = config
+        self._opener = opener or (lambda create: TransactionLog.from_config(config, create=create))
+        self._log: TransactionLog | None = None
+        self._lock = threading.Lock()
+
+    @property
+    def opened(self) -> bool:
+        return self._log is not None
+
+    def get(self, create: bool = True) -> TransactionLog | None:
+        with self._lock:
+            if self._log is None:
+                if not create and not Path(self._config.db_path).exists():
+                    return None
+                self._log = self._opener(create=create)
+            return self._log
+
+    def close(self) -> None:
+        with self._lock:
+            if self._log is not None:
+                self._log.close()
+                self._log = None

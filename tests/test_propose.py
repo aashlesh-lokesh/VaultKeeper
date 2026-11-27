@@ -207,10 +207,11 @@ def test_stored_batch_matches_the_preview(proposer: BatchProposer, root: Path, o
 def test_source_fingerprints_describe_the_entry_at_propose_time(proposer: BatchProposer, root: Path, opened):
     result = proposer.propose_batch([{"op": "move", "src": "Downloads/b.pdf", "dst": "Docs"}, {"op": "trash", "src": "Empty"}])
     file_fp, dir_fp = (o.src_fp for o in opened.logs[0].get_batch(result["batch_id"]).operations)
+    posix_extra = (lambda st: {} if os.name == "nt" else {"ctime_ns": st.st_ctime_ns})
     st = os.lstat(root / "Downloads" / "b.pdf")
-    assert file_fp == {"type": "file", "size": 9, "mtime_ns": st.st_mtime_ns, "dev": st.st_dev, "ino": st.st_ino}
+    assert file_fp == {"type": "file", "size": 9, "mtime_ns": st.st_mtime_ns, "dev": st.st_dev, "ino": st.st_ino, **posix_extra(st)}
     st = os.lstat(root / "Empty")
-    assert dir_fp == {"type": "dir", "mtime_ns": st.st_mtime_ns, "dev": st.st_dev, "ino": st.st_ino}
+    assert dir_fp == {"type": "dir", "mtime_ns": st.st_mtime_ns, "dev": st.st_dev, "ino": st.st_ino, **posix_extra(st)}
 
 
 def test_paths_are_stored_canonically(proposer: BatchProposer, root: Path):

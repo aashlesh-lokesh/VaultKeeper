@@ -4,9 +4,10 @@ Launch:  vaultkeeper-fileops [--config PATH]
          (config selection: --config, then VAULTKEEPER_CONFIG, then config/config.yaml; see D8)
 
 stdout carries the MCP protocol and nothing else. This module never prints; the SDK logs to stderr.
-The tools are a thin adapter over ReadOnlyOps and BatchProposer: same argument names, defaults and
-result dicts. The transaction log is opened lazily, on the first valid propose_batch call, so
-starting the server or using the read-only tools creates no database.
+The tools are a thin adapter over ReadOnlyOps, BatchProposer and BatchExecutor: same argument
+names, defaults and result dicts. The transaction log is shared and opened lazily (LazyLog): a valid
+propose_batch creates it; execute_batch only opens an existing one. Starting the server or using the
+read-only tools creates no database.
 """
 
 from __future__ import annotations
@@ -25,7 +26,9 @@ from pydantic import BaseModel, Field
 from vaultkeeper.common.config import Config, ConfigError, load_config
 from vaultkeeper.common.errors import VaultError
 from vaultkeeper.fileops.batch import BatchProposer
+from vaultkeeper.fileops.executor import BatchExecutor
 from vaultkeeper.fileops.readonly import ReadOnlyOps
+from vaultkeeper.fileops.txlog import LazyLog
 
 SERVER_NAME = "vaultkeeper-fileops"
 
@@ -40,6 +43,8 @@ INSTRUCTIONS = (
 READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
 # propose_batch changes no file, but it does record a new batch in the log on every call.
 PROPOSE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False)
+# execute_batch is THE mutation: it moves, renames, creates and trashes entries.
+EXECUTE = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=False)
 
 
 def _operations_schema(max_ops: int) -> dict[str, Any]:
@@ -84,6 +89,7 @@ OptionalInt = Annotated[int | None, Field(strict=True)]
 # Each operation object is validated by BatchProposer (one code per problem, every problem listed),
 # not by pydantic, so the SDK only checks "a list of JSON objects" here.
 OperationsArg = Annotated[list[dict[str, Any]], Field(strict=True, description="Operations in execution order.")]
+BatchIdArg = Annotated[str, Field(strict=True, description="The batch_id returned by propose_batch.")]
 
 
 def _call(fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
@@ -176,11 +182,18 @@ class StrictArgumentsMiddleware:
         return {**tool, "inputSchema": self._closed(tool["name"], schema)}
 
 
-def build_server(config: Config, ops: ReadOnlyOps | None = None, proposer: BatchProposer | None = None) -> MCPServer:
-    """Create the server for `config`. Tests pass their own Config (and optionally ReadOnlyOps and
-    BatchProposer). Nothing here opens the transaction log."""
+def build_server(
+    config: Config,
+    ops: ReadOnlyOps | None = None,
+    proposer: BatchProposer | None = None,
+    executor: BatchExecutor | None = None,
+) -> MCPServer:
+    """Create the server for `config`. Tests pass their own Config (and optionally the services).
+    Nothing here opens the transaction log; the proposer and executor share one LazyLog."""
     ops = ops or ReadOnlyOps(config)
-    proposer = proposer or BatchProposer(config, ops.guard)
+    log = LazyLog(config)
+    proposer = proposer or BatchProposer(config, ops.guard, log_factory=lambda: log.get(True))
+    executor = executor or BatchExecutor(config, ops.guard, log_provider=log.get)
     allowed_arguments: dict[str, frozenset[str]] = {}
     server = MCPServer(
         SERVER_NAME,
@@ -280,12 +293,27 @@ def build_server(config: Config, ops: ReadOnlyOps | None = None, proposer: Batch
     def propose_batch(operations: OperationsArg) -> dict[str, Any]:
         return _call(proposer.propose_batch, operations)
 
+    @server.tool(
+        annotations=EXECUTE,
+        description=(
+            "Execute a batch previously returned by propose_batch. This CHANGES FILES: only call it after "
+            "the user has explicitly approved that exact batch. The batch must still be 'proposed' and "
+            "unexpired; every operation is re-checked against the disk first, and if anything changed "
+            "since the proposal it fails with BATCH_STALE and nothing is touched. If an operation fails "
+            "midway, completed operations are reversed automatically: 'state' is then 'rolled_back' "
+            "(fully reversed) or 'failed' (see rollback.not_reverted). Nothing is ever overwritten or "
+            "deleted; trash goes to VaultKeeper's trash folder."
+        ),
+    )
+    def execute_batch(batch_id: BatchIdArg) -> dict[str, Any]:
+        return _call(executor.execute_batch, batch_id)
+
     # The advertised item schema (with the configured maxItems) is attached at tools/list time by
     # StrictArgumentsMiddleware, because annotations are evaluated at module scope (PEP 563).
 
     # Accepted argument names come straight from each tool function's signature, so the
     # middleware's rule can never drift from the registered schema.
-    for fn in (list_directory, get_file_info, search_files, read_text_file, propose_batch):
+    for fn in (list_directory, get_file_info, search_files, read_text_file, propose_batch, execute_batch):
         allowed_arguments[fn.__name__] = frozenset(inspect.signature(fn).parameters)
     return server
 

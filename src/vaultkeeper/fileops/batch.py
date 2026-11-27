@@ -46,6 +46,7 @@ from vaultkeeper.common.paths import (
     is_link_stat,
     is_ordinary_stat,
 )
+from vaultkeeper.fileops import fsops
 from vaultkeeper.fileops.txlog import OPERATION_TYPES, BatchRecord, NewOperation, TransactionLog
 
 # Error codes (whole request)
@@ -439,14 +440,9 @@ class BatchProposer:
     def _fingerprint(source: SafePath) -> dict[str, Any]:
         """What the source looked like at propose time; the executor compares it before acting."""
         try:
-            st = os.lstat(source.path)
+            return fsops.fingerprint(source.path)  # the executor compares with the same function
         except OSError as exc:
             raise _Problem(PATH_INACCESSIBLE, f"cannot inspect '{source.rel}': {exc.strerror or exc}") from exc
-        is_dir = stat.S_ISDIR(st.st_mode)
-        fp: dict[str, Any] = {"type": "dir" if is_dir else "file", "mtime_ns": st.st_mtime_ns, "dev": st.st_dev, "ino": st.st_ino}
-        if not is_dir:
-            fp["size"] = st.st_size
-        return fp
 
     def _display_rel(self, path: Path) -> str:
         for root in self.guard.roots:

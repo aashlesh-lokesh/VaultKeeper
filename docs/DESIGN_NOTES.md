@@ -1248,7 +1248,7 @@ source changes**: every check below passed on the first run.
     server listening on localhost:6277" and a session token, and `http://localhost:6274/` answered 200.
     It declares Node `>=22.7.5` but ran here.
   - **Not done here:** clicking through the UI. Run it yourself, ideally after upgrading Node to 22 LTS,
-    which also lets the 2.x UI start.
+    which also lets the 2.x UI start. **Done in step 14** with the 1.0.5 UI (D20).
   - **Manual UI steps:**
     0. **Start from a fresh fixture with empty history.** Don't reuse the one the script just ran,
        because its log already holds a batch. Build a new one by hand: a new empty folder containing
@@ -1262,7 +1262,8 @@ source changes**: every check below passed on the first run.
        `Archive/report.pdf` after execute, original after undo.
 - **What this does and doesn't establish:**
   - The automated stdio test and the Inspector CLI run are **verified results**.
-  - The Inspector UI walkthrough is a **manual check still to do**; only its launch was verified.
+  - The Inspector UI walkthrough was a **manual check still to do** here; only its launch was verified.
+    Step 14 completed it (D20).
   - The real sandbox and `data/` were never used.
   - The WSL runner has no MCP SDK, so the MCP tests, including the new workflow test, run only in the
     Windows venv.
@@ -1621,3 +1622,195 @@ source changes**: every check below passed on the first run.
   - mutations not tracked for tool calls: 1 test fails
 - **Manual check (not automated):** a real session against a provider with the real sandbox, e.g.
   "organize the sandbox by file type" → preview → `y` → `history` → `undo <id>`, is step 14's demo.
+
+### D20. Phase 1 acceptance demo (step 14)
+- **Rule: demos run on disposable copies.** The demos never used the project's `sandbox/` or `data/`.
+  Each one got a fresh folder with its own `vk.yaml` (absolute paths), its own transaction log
+  (`<demo>/data/`, created only by the first valid proposal), and a recorded baseline:
+
+  ```powershell
+  # Run from the repo root. <demo> is an absolute path to a NEW folder outside the repo.
+  # 0. Create the parent folder first. build_sandbox() creates only the final 'sandbox' folder,
+  #    never missing parents (mkdir without parents=True, D6), so it fails if <demo> is missing.
+  #    New-Item also fails if <demo> already exists: pick a fresh name.
+  New-Item -ItemType Directory "<demo>"
+  # 1. Generate the sandbox inside it (the same deterministic generator as scripts/make_sandbox.py).
+  uv run python -c "import sys, pathlib; sys.path.insert(0, 'scripts'); from make_sandbox import build_sandbox; build_sandbox(pathlib.Path(r'<demo>\sandbox'))"
+  # 2. Its own config, with absolute paths; data\ is created later by the first valid proposal.
+  Set-Content -Encoding utf8 "<demo>\vk.yaml" "allowed_roots:`n  - '<demo>/sandbox'`ndb_path: '<demo>/data/vaultkeeper.db'"
+  # 3. Record the starting tree. The baseline must be OUTSIDE <demo>\sandbox (record refuses otherwise).
+  uv run python scripts/demo_snapshot.py record  "<demo>\sandbox" "<demo>\baseline.json"
+  # 4. Run the session, then compare at any point (exit 0 = identical, 1 = different, 2 = usage error).
+  uv run vaultkeeper chat --config "<demo>\vk.yaml"
+  uv run python scripts/demo_snapshot.py compare "<demo>\sandbox" "<demo>\baseline.json"
+  ```
+
+  `scripts/demo_snapshot.py` never changes the scanned folder.
+  - It compares **the whole tree, VaultKeeper's trash included**: every path, the type of each entry,
+    and size plus SHA-256 for each file.
+  - **The only tolerated difference** is an **empty** `.vaultkeeper_trash` folder that the baseline
+    didn't have. Executing a batch that trashes something creates it, and undo restores the entries
+    but deliberately keeps the folder.
+  - Anything still inside the trash (a file, an empty `<batch>/<seq>` slot, a nested folder) is
+    `added: ...`, and the exit code is 1. So is a trash *file*, and any change to a trash the
+    baseline already had.
+  - **Usage errors exit 2** before anything is read or written:
+    - a folder that doesn't exist, or isn't a folder (a missing root would otherwise snapshot as
+      empty and "match" an empty baseline)
+    - a baseline path inside the scanned folder, even written as `Photos/../Docs/b.json` (recording
+      it would change the very tree being recorded)
+    - `compare` without a baseline
+  - Folder mtimes are not compared, because creating and removing a child changes them.
+  - **Links and junctions are entries, never paths to scan through.** Each entry is classified
+    with `lstat`. Only an ordinary folder is descended into; a symlink is `link`, and any other
+    Windows reparse point (a directory junction, for example) is `reparse`. Each is recorded with its
+    target when readable. `Path.rglob()` and `Path.is_dir()` follow junctions, so an earlier draft
+    scanned outside files through a junction and accepted a `.vaultkeeper_trash` **junction** to an
+    empty outside folder as the tool's empty trash. The empty-trash exception now applies only to
+    an ordinary folder, and a root that is a link or junction is a usage error.
+  - **The baseline is written atomically, as a new file.** `record` writes a temporary file next
+    to the baseline and then `os.replace()`s it onto the name. That replaces the directory entry,
+    so if the existing baseline was a **hard link** to a file inside the scanned tree, that file
+    keeps its bytes. An earlier draft wrote through the existing file and overwrote the scanned
+    file. A baseline path that is a folder, or whose folder doesn't exist, is a usage error.
+
+  Earlier drafts got five of these wrong:
+  1. they ignored the trash's contents, so leftovers reported `IDENTICAL` with exit 0
+  2. they accepted a missing root
+  3. they wrote a baseline placed inside the fixture
+  4. they wrote through a hard-linked baseline
+  5. they followed junctions
+
+  `tests/test_demo_snapshot.py` (23 tests; the junction cases are Windows-only and ran here) covers
+  each case. Reverting each fix makes its tests fail (checked).
+- **Real-provider CLI session: passed** (2026-11-27, fixture: 77 files, 23 folders, 3.9 MB from
+  the generator).
+  - **The first, broad request (`organize the sandbox by file type`) did not complete.** The primary
+    (Groq) hit its **rate limit** and the backup (Gemini) returned **HTTP 404**. The client reported
+    both, sanitized (D18), and the session kept running. **The 404's cause is unconfirmed**: it was
+    not investigated, and nothing here establishes whether it came from configuration, model
+    availability, the provider's endpoint, or the client. Until it is reproduced and explained,
+    don't rely on Gemini as the backup.
+  - **A scoped retry through Groq** proposed batch `20261127-131658-4666`: `3 mkdir, 3 move`
+    (`png/`, `txt/` and `md/`, then one root-level `.png`, `.txt` and `.md` file into each). The
+    preview showed every row, and the user typed `y`. After execution the changes matched the
+    batch exactly on disk and in `history` (verified by the reviewer).
+  - **`undo 20261127-131658-4666`** showed its dry-run preview and asked separately. After `y`, all 6
+    operations were `undone`, the batch was `undone` (with `executed_at` and `undone_at` set), and
+    `demo_snapshot.py compare` reported the tree **identical to the baseline**. Re-checked here,
+    read-only, with the corrected script: identical, trash included (this batch trashed nothing, so
+    no trash folder exists). The Inspector fixture re-checks identical too.
+  - **Credentials:** the CLI read `.env` itself and printed only `model: <provider> · <model>`.
+    No key appears in the session transcript or in these notes, and the File Ops subprocess got
+    only the allowlisted environment (D19).
+- **MCP Inspector UI walkthrough: done** (Inspector **1.0.5** on Node 20.18.0, a separate fixture as
+  in D17 step 0, driven through the browser UI). Launch:
+  `MCP_AUTO_OPEN_ENABLED=false npx -y @modelcontextprotocol/inspector@1.0.5 -e "VAULTKEEPER_CONFIG=<abs>/vk.yaml" <repo>/.venv/Scripts/vaultkeeper-fileops.exe`.
+  Then open the printed `http://localhost:6274/?MCP_PROXY_AUTH_TOKEN=...` URL, click **Connect**,
+  go to **Tools → List Tools**, and select each tool.
+
+  | D17 row | Result in the UI |
+  |---|---|
+  | 1 `tools/list` | pass: the 8 tools, no `recover_batch`; annotations shown (e.g. `list_directory` read-only, not destructive) |
+  | 2 `list_directory` | pass: `Docs`, `Photos`, rooted at the fixture; "Valid according to output schema" |
+  | 3 `list_history` | pass: `batches: []`, and still no `data/` folder |
+  | 4 propose outside the root | pass: `BATCH_REJECTED … PATH_OUTSIDE_ROOTS`, nothing stored, no `data/` |
+  | 5 propose `mkdir Archive` + move | pass: `proposed`, `1 mkdir, 1 move`; tree identical to the baseline; `data/` created now |
+  | 6 undo while proposed | pass: `BATCH_STATE` (`dry_run` checked off before running) |
+  | 7 execute | pass: `done`, `executed: [1, 2]`; on disk exactly `+Archive`, `+Archive/report.pdf`, `-Docs/report.pdf`, same SHA-256 |
+  | 8 execute again | pass: `BATCH_STATE … is done` |
+  | 9 `list_history {limit: 5}` | pass: the batch, `done` |
+  | 10 undo, `dry_run` ticked | pass: `dry_run: true`, predicted `undone`, `undone: [2, 1]`; disk unchanged |
+  | 11 undo, `dry_run` unticked | pass: `undone`, `undone: [2, 1]`, `skipped: []`; tree **identical to the baseline** |
+  | 12 `list_history` | pass: `undone`, with `undone_at` |
+  | 13 `get_file_info ../../Windows` | pass: `PATH_OUTSIDE_ROOTS` |
+  | 14 unknown argument `force` | **not possible in the UI**: the form renders only the schema's properties (`additionalProperties: false`). Covered by the Inspector CLI run (D17) and the stdio test |
+  | 15 `execute_batch 20260101-000000-abcd` | pass: `BATCH_NOT_FOUND` |
+
+  The "Environment Variables" panel listed only the Inspector's own allowlist (`APPDATA`, `PATH`,
+  `SYSTEMROOT`, `TEMP`, `USERPROFILE`, ...) plus `VAULTKEEPER_CONFIG`; no provider key was among
+  them. `outside/secret.txt` was never read or moved. The fixture ended identical to its baseline.
+- **Inspector UI pitfalls found while doing this:**
+  - **Field edits commit only when the field loses focus.** Typing new JSON into `operations` and
+    clicking **Run Tool** at once sent the *previous* value (a second `BATCH_REJECTED`; nothing was
+    stored). Click elsewhere first, and for `execute_batch` / `undo_batch` check the request under
+    **History** before trusting the result.
+  - Select-all plus Delete in a text area once left a stray `a`, so `execute_batch` received
+    `a20261127-…` and answered `BATCH_NOT_FOUND`; nothing ran. Triple-click and then type to replace
+    the text, and check the field.
+  - The `dry_run` checkbox is the only thing separating a preview from a real undo. Look at it before
+    every `undo_batch` run.
+  - Stopping the `npx` process **left both Node processes listening** on 6274 and 6277, and they had
+    to be ended separately (their spawned File Ops server had already exited). The URL's
+    `MCP_PROXY_AUTH_TOKEN` is a local session secret. Keep it out of notes and screenshots (it is
+    redacted here).
+  - 1.0.5 prints a deprecation notice ("v1 receives security fixes only"). The 2.x UI still needs
+    Node `^20.19.0 || >=22.12.0` (D17).
+- **Checks, and their status.**
+  - **Verified:**
+    - the Windows suite (843 passed, 13 skipped at step 13)
+    - the stdio main-flow test (D19)
+    - the real-provider propose → approve → execute → history → undo → approve → baseline match
+      above
+    - the Inspector CLI walkthrough (D17)
+    - the Inspector UI rows 1–13 and 15
+  - **Still manual or open:**
+    - completing the *broad* request with a working provider, because rate limits are outside the
+      code
+    - reproducing and explaining the Gemini backup's 404 (cause unconfirmed)
+    - the step 13 WAL-contention test, which failed once and couldn't be reproduced (12 of 12
+      isolated runs passed; cause unknown)
+- **What Phase 1 delivers.**
+  - **A File Ops MCP server** with 8 tools, every path confined by one `PathGuard`.
+  - **Changes only as validated batches.** A batch is simulated before it is stored, re-checked
+    against the disk before it runs, applied with no-overwrite renames under a write-ahead log, and
+    rolled back automatically if it fails halfway.
+  - **Best-effort undo** that skips rather than overwrites, plus history and explicit recovery.
+  - **An LLM client** with one retry policy and provider fallback, with secrets kept out of errors
+    and logs.
+  - **A CLI agent** in which only the user's `y` at a preview drawn from the server's own result can
+    execute or undo anything.
+- **Known limitations (Phase 1).**
+  - **Approval is enforced by this CLI, not by the server.** Any other MCP client can call
+    `execute_batch` directly. The Shield gateway (Phase 3) moves that rule out of the client.
+  - **Prompt injection** in file contents is only addressed by a prompt line. Containment comes in
+    Phases 3–4.
+  - **Provider limits:** free-tier rate limits can stop a broad request, as in this demo.
+    Misconfigured backups only show up when they are tried.
+  - **Not offered yet:** `recover_batch` in the CLI, and cross-volume moves (`CROSS_DEVICE`).
+    Symlinks and junctions are refused for mutation.
+  - **The model's output:** answers are printed as plain text, not Markdown, and there is no cap on
+    the number of tool calls in one response.
+  - Undo restores **locations**, not file contents.
+  - A tiny TOCTOU window remains between the last check and each OS call (D10, D15). The
+    no-overwrite primitives mean a race can make an operation fail and roll back, but never
+    overwrite. Fingerprints can't detect a replacement that copies inode number, size and mtime
+    (D15).
+- **Interview questions (Phase 1), with short answers.**
+  1. *Why not just tell the model to ask before changing files?* A prompt is a request, and text
+     injected into a file can override it. Here the model is never given `execute_batch`. Only CLI
+     code calls it, with exactly the batch id it displayed, after the user types `y` at a preview
+     built from the **server's stored result**, not from the model's description. The model
+     proposes; a human keystroke executes (D19).
+  2. *What happens if a batch fails halfway?* Each operation is logged as `in_progress` and committed
+     **before** its filesystem call (write-ahead). If one fails, the completed operations are
+     reversed newest first, each re-checked before it moves back. The batch ends `rolled_back` if
+     all of them were reversed, or `failed` with exactly what wasn't. Every move is a no-overwrite
+     rename, so a failure never destroys data.
+     - **A single-rename operation either happens or doesn't.**
+     - **The Windows case-only rename is the exception.** It takes two legs through a temporary
+       name. If the second leg fails and reversing the first fails too, the entry is left at that
+       temporary name: partially applied, but not lost. The batch then ends `failed`, and that
+       exact temporary path is recorded in `rollback.not_reverted[].location`, in `actual_dst` in
+       the result, and in the log, so it can be found and restored (D15). Its deterministic name
+       also lets undo and recovery find it later (D16).
+
+     A crash mid-run is reconciled from the log by an explicit `recover_batch` (D15, D16).
+  3. *How are `..`, symlinks and junctions kept out?* Every path goes through one `PathGuard`.
+     - It rejects malformed Windows forms (UNC, `C:foo`, alternate data streams, reserved names).
+     - It resolves the **parent** folder through links but not the final name, then checks
+       containment with `commonpath` on case-folded paths, so `sandbox2` doesn't count as inside
+       `sandbox`.
+     - Links are refused for mutation.
+     - Paths are re-resolved immediately before each operation, and no-overwrite primitives turn
+       the remaining race into a clean failure (D10, D15).

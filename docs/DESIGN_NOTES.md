@@ -407,7 +407,9 @@ Newest phase at the bottom.
   This opens the Inspector UI, which spawns the server over stdio. **Tools → List Tools** shows the four
   read-only tools plus `propose_batch` (step 8, D14), `execute_batch` (step 9, D15), `undo_batch` and
   `list_history` (step 10, D16); try `list_directory` with no arguments, then reuse an entry's `path` in `get_file_info`.
-  (Documented, not exercised by the automated suite; the stdio smoke test covers the same transport.)
+  Step 11 (D17) runs the full workflow through the Inspector's CLI mode
+  (`scripts/inspector_walkthrough.sh`) and documents the UI steps, the Node requirement and the `-e VAULTKEEPER_CONFIG`
+  form (the Inspector reserves `--config`).
 - **Thin adapter.** `build_server(config, ops=None, proposer=None)` builds one `ReadOnlyOps` and
   registers `list_directory`, `get_file_info`, `search_files` and `read_text_file` as closures over it,
   plus `propose_batch` (step 8, D14), `execute_batch` (step 9, D15), `undo_batch` and `list_history`
@@ -991,7 +993,11 @@ Newest phase at the bottom.
     touches nothing.
   - Tests cover a live run paused mid-operation, where a second caller's recovery gets `EXECUTOR_BUSY`
     and the run then completes. They also cover a lock held by **another process**: recovery is
-    refused until that process is killed, then succeeds.
+    refused until that process is killed, then succeeds. The OS releases a dead process's lock
+    **asynchronously**, and on Windows the release can trail the process exit slightly: one run saw
+    `EXECUTOR_BUSY` immediately after the kill. Recovery deliberately never waits, so the test waits,
+    for at most 10 s, until the lock is free before recovering. In practice: if `recover_batch` reports
+    `EXECUTOR_BUSY` right after a crash, retry it a moment later.
 - **`undo_batch(batch_id, dry_run=False)`** is allowed from `done` or `partially_undone`. It also
   accepts `undoing`, but only with the lock held, where it means an earlier undo was interrupted and
   this call resumes it. The batch goes `done | partially_undone → undoing → undone | partially_undone`.
@@ -1138,3 +1144,125 @@ Newest phase at the bottom.
   - A batch left `executing` because the *log* failed while the process lived (D15) is also handled by
     recovery once that run has returned.
   - Trash slots created right before a crash are removed only if empty.
+
+### D17. End-to-end over stdio and in MCP Inspector (step 11)
+Steps 8–10 already registered `propose_batch`, `execute_batch`, `undo_batch` and `list_history`, so this
+step **verifies the complete workflow across the installed server's process boundary**. It needed **no
+source changes**: every check below passed on the first run.
+
+- **Automated (Windows venv):** `tests/test_server_mcp.py::test_stdio_complete_workflow_and_history_across_restarts`.
+  - **Setup:** it launches the **installed** `vaultkeeper-fileops` console script with `--config` pointing
+    at a disposable config, root and SQLite database under `tmp_path`, from an unrelated working
+    directory.
+  - **Session 1:**
+    1. Discover exactly the eight tools and check their annotations.
+    2. List the fixture. History is empty and no database exists yet.
+    3. A rejected proposal returns `BATCH_REJECTED` (`PATH_OUTSIDE_ROOTS` inside) and creates no
+       database.
+    4. Propose an ordered `mkdir Archive` and `move Docs/report.pdf → Archive`, reusing the absolute
+       `path` from the listing. The tree is unchanged, and the batch is recorded.
+    5. State checks. `batch_id: 123` must fail **argument validation** ("validation error … batch_id");
+       a coerced `"123"` would instead have run the tool and answered `BATCH_NOT_FOUND`.
+    6. **Explicit** `execute_batch`: the files moved, and a second execute gets `BATCH_STATE`. History
+       shows `done`. Then `undo_batch {dry_run: "yes"}` on this **executed** batch must fail
+       validation, with files and history unchanged. On a proposed batch, a coerced real undo would
+       also have errored and hidden the problem.
+    7. `undo_batch(dry_run=true)` predicts `[2, 1]` and changes no file and no history.
+    8. `undo_batch`: the original tree is back (names and contents), and history shows `undone` with
+       `executed_at`/`undone_at`.
+  - **Session 2 (a new server process):** history is identical, so it survived the restart, and a
+    second undo gets `BATCH_STATE`. The tree is still the original.
+- **Contract checked across the boundary**
+
+  | Property | Check |
+  |---|---|
+  | Tool set | exactly 8; **`recover_batch` is not an MCP tool**. It is Python-only (D16), so the model can't trigger recovery |
+  | Read-only vs mutating | `list_directory`, `get_file_info`, `search_files`, `read_text_file` and `list_history` are `readOnlyHint: true`, `destructiveHint: false`. `propose_batch` is `readOnlyHint: false` (it writes the log) and `destructiveHint: false` (never a file). `execute_batch` and `undo_batch` are `destructiveHint: true` |
+  | Closed schemas | every input schema has `additionalProperties: false`; an unknown argument such as `force` gives `INVALID_ARGUMENT` naming it |
+  | Strict types | `batch_id: 123` and `dry_run: "yes"` fail argument validation before the tool runs. Making either field non-strict makes the test fail (checked) |
+  | Stable codes, once each | `BATCH_REJECTED`, `PATH_OUTSIDE_ROOTS`, `BATCH_STATE`, `BATCH_NOT_FOUND`, `INVALID_ARGUMENT` |
+- **MCP Inspector, CLI mode: run and passing here.** `bash scripts/inspector_walkthrough.sh <new-dir>`
+  (Git Bash on Windows, or bash, after `uv sync`) builds a disposable fixture:
+  - `sandbox/Docs/report.pdf`, `Docs/notes.txt`, `Photos/IMG_1.jpg`
+  - `vk.yaml` with `allowed_roots: [./sandbox]` and `db_path: ./data/vk.db`
+
+  - **It is non-destructive.** `<new-dir>` must not exist yet: any existing path is refused, and the
+    script never deletes anything, so the real sandbox, `data/` or an earlier fixture can't be
+    touched. The fixture root is created with an **exclusive** `mkdir -- "$ARG"`; only missing
+    *parents* use `mkdir -p`. A directory that appears between the existence check and creation
+    therefore makes the script stop, instead of being silently adopted as if it had created it.
+  - **The path is resolved once**, to an absolute path, before anything else, so a relative
+    `<new-dir>` works from any working directory.
+  - **Snapshot failures fail the run.** Every tree snapshot must succeed and be non-empty, and a
+    comparison with a missing snapshot fails.
+  - The script is stored with **LF** endings, pinned by `.gitattributes` (`*.sh text eol=lf`), because
+    `core.autocrlf=true` would otherwise check it out as CRLF, which bash rejects. Both WSL and Git
+    Bash pass `bash -n`.
+
+  It then drives the Inspector's **own MCP client** through 15 calls and 28 checks; each call is a
+  fresh server process, like a UI reconnect. It was verified with a **relative** path and with an
+  **absolute path containing spaces**, both giving **ALL CHECKS PASSED**, and existing directories were
+  refused and left untouched. One call, for reference:
+
+  ```
+  npx -y @modelcontextprotocol/inspector@2.15.0 --cli -e "VAULTKEEPER_CONFIG=<abs>/vk.yaml" \
+      <repo>/.venv/Scripts/vaultkeeper-fileops.exe \
+      --method tools/call --tool-name propose_batch \
+      --tool-arg 'operations=[{"op":"mkdir","dst":"Archive"},{"op":"move","src":"Docs/report.pdf","dst":"Archive"}]'
+  ```
+
+  | # | Call | Expected |
+  |---|---|---|
+  | 1 | `tools/list` | the 8 tools; destructive hint only on `execute_batch` and `undo_batch` |
+  | 2 | `list_directory` (no args) | `Docs`, `Photos` |
+  | 3 | `list_history` | `batches: []` |
+  | 4 | `propose_batch` moving `Docs/report.pdf` to `../outside` | error `BATCH_REJECTED … PATH_OUTSIDE_ROOTS`, nothing stored |
+  | 5 | `propose_batch` with `mkdir Archive`, then `move Docs/report.pdf → Archive` | `state: proposed`, `summary: 1 mkdir, 1 move`, a `batch_id`; **tree unchanged** |
+  | 6 | `undo_batch {batch_id}` | error `BATCH_STATE` (still proposed) |
+  | 7 | `execute_batch {batch_id}` | `state: done`, `executed: [1, 2]`; `Archive/report.pdf` exists |
+  | 8 | `execute_batch {batch_id}` again | error `BATCH_STATE` |
+  | 9 | `list_history {limit: 5}` | that batch, `done` |
+  | 10 | `undo_batch {batch_id, dry_run: true}` | `dry_run: true`, `state: undone`, `undone: [2, 1]`; **tree unchanged** |
+  | 11 | `undo_batch {batch_id}` | `state: undone`, `undone: [2, 1]`, `skipped: []`; **original tree back** |
+  | 12 | `list_history` | that batch, `undone` |
+  | 13 | `get_file_info {path: ../../Windows}` | error `PATH_OUTSIDE_ROOTS` |
+  | 14 | `list_history {limit: 5, force: true}` | error `INVALID_ARGUMENT: unknown argument(s) 'force'` |
+  | 15 | `execute_batch {batch_id: 20260101-000000-abcd}` | error `BATCH_NOT_FOUND` |
+
+  Inspector notes, found while doing this:
+  - **Pass the config through `-e VAULTKEEPER_CONFIG=...`, not `--config`.** The Inspector reserves
+    `--config` for its own configuration file.
+  - **The Inspector CLI converts `--tool-arg` values according to the tool's schema** (source:
+    `clients/cli/build/index.js`, `schema.type === "boolean"` → `value.toLowerCase() === "true"`), so
+    **`dry_run=yes` is sent as `false`, which is a REAL undo.** Type `dry_run=true` exactly. Strictness
+    therefore can't be tested through the Inspector CLI; the automated stdio test covers it with a raw
+    client. (My first draft used `dry_run="yes"` as a "strict" probe; that call really ran an undo, which
+    the `proposed` state refused. The step was removed.)
+  - Version pinned to 2.15.0 (released 2026-11-12) for repeatability; 2.17.0 was released the day this
+    was written.
+- **MCP Inspector, UI: launch verified; the clicks are a manual check.**
+  - **Blocked:** the 2.x UI does not start on this machine's **Node v20.18.0**. It fails with "Cannot
+    find native binding" from its `rolldown` dependency, which needs Node `^20.19.0 || >=22.12.0`.
+  - **Works:** the maintained **1.0.x** line starts: `npx -y @modelcontextprotocol/inspector@1.0.5 -e
+    "VAULTKEEPER_CONFIG=<abs>/vk.yaml" <repo>/.venv/Scripts/vaultkeeper-fileops.exe`. It printed "Proxy
+    server listening on localhost:6277" and a session token, and `http://localhost:6274/` answered 200.
+    It declares Node `>=22.7.5` but ran here.
+  - **Not done here:** clicking through the UI. Run it yourself, ideally after upgrading Node to 22 LTS,
+    which also lets the 2.x UI start.
+  - **Manual UI steps:**
+    0. **Start from a fresh fixture with empty history.** Don't reuse the one the script just ran,
+       because its log already holds a batch. Build a new one by hand: a new empty folder containing
+       `sandbox/Docs/report.pdf`, `sandbox/Docs/notes.txt`, `sandbox/Photos/IMG_1.jpg` and the `vk.yaml`
+       above, with **no** `data/` folder. `list_history` must then return `batches: []`.
+    1. Run the 1.0.5 command, open the printed URL (it includes the token) and click **Connect**.
+    2. Go to **Tools → List Tools** and check for 8 tools.
+    3. Run rows 2–15 of the table above with the same arguments. In the form, `operations` is a JSON
+       array and `dry_run` a checkbox.
+    4. Between steps, check the fixture folder in Explorer: unchanged after propose and preview,
+       `Archive/report.pdf` after execute, original after undo.
+- **What this does and doesn't establish:**
+  - The automated stdio test and the Inspector CLI run are **verified results**.
+  - The Inspector UI walkthrough is a **manual check still to do**; only its launch was verified.
+  - The real sandbox and `data/` were never used.
+  - The WSL runner has no MCP SDK, so the MCP tests, including the new workflow test, run only in the
+    Windows venv.

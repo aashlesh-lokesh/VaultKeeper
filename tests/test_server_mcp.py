@@ -490,3 +490,117 @@ async def test_undo_and_history_over_a_real_client(server, config, root: Path):
     ]
     assert [(b["batch_id"], b["state"]) for b in history["batches"]] == [(batch_id, "undone")]
     assert strict.is_error is True  # "yes" is not coerced to a bool
+
+
+# --- Step 11: the complete workflow across the installed server's stdio boundary -------------------
+
+
+def snapshot(folder: Path) -> dict[str, bytes | None]:
+    """Every entry (exact names) with file contents; None for folders."""
+    return {
+        p.relative_to(folder).as_posix(): (None if p.is_dir() else p.read_bytes())
+        for p in sorted(folder.rglob("*"))
+    }
+
+
+async def test_stdio_complete_workflow_and_history_across_restarts(root: Path, tmp_path: Path):
+    script = _installed_script()
+    if script is None:
+        pytest.skip(f"the {SERVER_NAME} console script is not installed (run `uv sync`)")
+    db = (tmp_path / "data" / "vk.db").resolve()
+    config_file = tmp_path / "cfg" / "vk.yaml"
+    config_file.parent.mkdir()
+    config_file.write_text(f"allowed_roots:\n  - '{root.resolve()}'\ndb_path: '{db}'\n", encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    params = StdioServerParameters(
+        command=script, args=["--config", str(config_file)], env=dict(os.environ), cwd=str(elsewhere)
+    )
+    original = snapshot(root)
+
+    async with Client(params) as client:
+        # discovery: all eight tools, and which of them may change files or the log
+        tools = {t.name: t for t in (await client.list_tools()).tools}
+        assert set(tools) == TOOL_NAMES and len(tools) == 8
+        assert "recover_batch" not in tools  # Python-only by design (D16)
+        for name in READ_ONLY_TOOLS:
+            assert tools[name].annotations.read_only_hint is True, name
+            assert tools[name].annotations.destructive_hint is False, name
+        assert tools["propose_batch"].annotations.read_only_hint is False  # writes the log...
+        assert tools["propose_batch"].annotations.destructive_hint is False  # ...but never a file
+        for name in ("execute_batch", "undo_batch"):
+            assert tools[name].annotations.destructive_hint is True, name
+        assert all(t.input_schema.get("additionalProperties") is False for t in tools.values())
+
+        # inspect the fixture; nothing has created a database yet
+        listing = payload(await client.call_tool("list_directory", {}))
+        assert [e["name"] for e in listing["entries"]] == ["Docs", "Photos"]
+        docs = next(e["path"] for e in listing["entries"] if e["name"] == "Docs")
+        assert payload(await client.call_tool("list_history", {}))["batches"] == []
+        assert not db.exists()
+
+        # a rejected proposal is a coded error and stores nothing
+        rejected = error_text(await client.call_tool(
+            "propose_batch", {"operations": [{"op": "move", "src": f"{docs}/report.pdf", "dst": "../outside"}]}
+        ))
+        assert rejected.count("BATCH_REJECTED") == 1 and "PATH_OUTSIDE_ROOTS" in rejected
+        assert not db.exists()
+
+        # propose an ordered mkdir-then-move batch (reusing the absolute path from the listing)
+        operations = [{"op": "mkdir", "dst": "Archive"}, {"op": "move", "src": f"{docs}/report.pdf", "dst": "Archive"}]
+        proposal = payload(await client.call_tool("propose_batch", {"operations": operations}))
+        batch_id = proposal["batch_id"]
+        assert [(o["seq"], o["op"], o["dst_rel"]) for o in proposal["operations"]] == [
+            (1, "mkdir", "Archive"), (2, "move", "Archive/report.pdf"),
+        ]
+        assert snapshot(root) == original  # the proposal touched nothing
+        assert db.exists()  # ...but it was recorded
+
+        # strict inputs and state errors before execution. 123 must fail ARGUMENT VALIDATION: if it were
+        # coerced to "123" the tool would run and answer BATCH_NOT_FOUND instead.
+        numeric = error_text(await client.call_tool("execute_batch", {"batch_id": 123}))
+        assert "validation error" in numeric and "batch_id" in numeric
+        assert "BATCH_NOT_FOUND" not in numeric and "BATCH_STATE" not in numeric
+        typo = error_text(await client.call_tool("execute_batch", {"batch_id": batch_id, "force": True}))
+        assert typo.count("INVALID_ARGUMENT") == 1 and "'force'" in typo
+        assert error_text(await client.call_tool("undo_batch", {"batch_id": batch_id})).count("BATCH_STATE") == 1
+        missing = error_text(await client.call_tool("execute_batch", {"batch_id": "20260101-000000-abcd"}))
+        assert missing.count("BATCH_NOT_FOUND") == 1
+        assert snapshot(root) == original
+
+        # explicit execution
+        executed = payload(await client.call_tool("execute_batch", {"batch_id": batch_id}))
+        assert executed["state"] == "done" and executed["executed"] == [1, 2]
+        after = snapshot(root)
+        assert after["Archive/report.pdf"] == b"p" * 100 and "Docs/report.pdf" not in after
+        assert error_text(await client.call_tool("execute_batch", {"batch_id": batch_id})).count("BATCH_STATE") == 1
+        history = payload(await client.call_tool("list_history", {"limit": 5}))["batches"]
+        assert [(b["batch_id"], b["state"], b["summary"]) for b in history] == [(batch_id, "done", "1 mkdir, 1 move")]
+
+        # dry_run: "yes" on an EXECUTED batch: a coerced real undo would succeed here and move files,
+        # so this proves it is rejected by validation before the tool runs
+        yes = error_text(await client.call_tool("undo_batch", {"batch_id": batch_id, "dry_run": "yes"}))
+        assert "validation error" in yes and "dry_run" in yes
+        assert snapshot(root) == after  # no undo happened
+        assert payload(await client.call_tool("list_history", {"limit": 5}))["batches"] == history  # still done
+
+        # preview the undo: it predicts everything and changes nothing
+        preview = payload(await client.call_tool("undo_batch", {"batch_id": batch_id, "dry_run": True}))
+        assert preview["dry_run"] is True and preview["state"] == "undone" and preview["undone"] == [2, 1]
+        assert snapshot(root) == after
+        assert payload(await client.call_tool("list_history", {}))["batches"][0]["state"] == "done"
+
+        # undo for real: the original tree is back
+        undone = payload(await client.call_tool("undo_batch", {"batch_id": batch_id}))
+        assert undone["state"] == "undone" and undone["undone"] == preview["undone"] and undone["skipped"] == []
+        assert snapshot(root) == original
+        final = payload(await client.call_tool("list_history", {}))["batches"]
+        assert [(b["batch_id"], b["state"]) for b in final] == [(batch_id, "undone")]
+        assert final[0]["executed_at"] and final[0]["undone_at"]
+
+    # a second client session = a new server process: the history is durable
+    async with Client(params) as client:
+        again = payload(await client.call_tool("list_history", {}))["batches"]
+        assert again == final
+        assert error_text(await client.call_tool("undo_batch", {"batch_id": batch_id})).count("BATCH_STATE") == 1
+    assert snapshot(root) == original

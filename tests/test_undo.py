@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -449,6 +450,13 @@ def test_a_lock_held_by_another_process_blocks_recovery_until_it_exits(proposer,
     finally:
         holder.kill()  # the "live executor" dies: the OS releases its lock
         holder.wait(10)
+    # The OS releases a dead process's lock asynchronously; on Windows that can lag the process exit
+    # slightly (seen once: EXECUTOR_BUSY right after kill). Recovery never waits by design, so wait here.
+    lock = RunLock(lock_path_for(db_path))
+    deadline = time.monotonic() + 10
+    while not lock.is_free():
+        assert time.monotonic() < deadline, "the dead process's lock was never released"
+        time.sleep(0.05)
     assert manager.recover_batch(batch_id)["state"] == "rolled_back"
     assert (root / "old.log").read_bytes() == b"log"
 

@@ -46,6 +46,10 @@ _ZIP_CENTRAL_ENTRY = b"PK\x01\x02"
 _DOCX_MAIN_PART = "word/document.xml"
 _STREAM_BYTES = 1 << 16
 
+# Part of what the index remembers about each file: bump it when extraction or chunking changes, so
+# unchanged files are processed again. A PyMuPDF upgrade can change PDF text, so its version is included.
+EXTRACTION_VERSION = f"1/pymupdf-{pymupdf.VersionBind}"
+
 # The default text flags keep ligatures as single characters, which would hide "office" from keyword search.
 _PDF_FLAGS = pymupdf.TEXTFLAGS_TEXT & ~pymupdf.TEXT_PRESERVE_LIGATURES
 _NEWLINES = re.compile(r"\r\n?")
@@ -85,14 +89,19 @@ def extract(scope: IndexScope, source: SourceFile) -> Extraction:
         data = read_source(scope, source)
     except VaultError as exc:
         return Extraction(TOO_LARGE if exc.code == SOURCE_TOO_LARGE else UNAVAILABLE, detail=str(exc))
+    return extract_bytes(data, PurePath(source.path).suffix, scope.settings)
+
+
+def extract_bytes(data: bytes, suffix: str, settings: RagSettings) -> Extraction:
+    """Parse bytes already read. A pure function of its arguments, so a hash of `data` identifies the result."""
     if not data:
         return Extraction(EMPTY, detail="the file is empty")
-    suffix = PurePath(source.path).suffix.lower()
+    suffix = suffix.lower()
     parse = {".pdf": _pdf, ".docx": _docx, ".md": _text, ".txt": _text}.get(suffix)
     if parse is None:
         return Extraction(UNAVAILABLE, detail=f"unsupported file type '{suffix}'")
     try:
-        return parse(data, scope.settings)
+        return parse(data, settings)
     except _Stop as stop:
         return Extraction(stop.status, detail=stop.detail)
 

@@ -24,7 +24,7 @@ from vaultkeeper.fileops import fsops
 from vaultkeeper.fileops import manage as mg
 from vaultkeeper.fileops.batch import BatchProposer
 from vaultkeeper.fileops.manage import BatchManager
-from vaultkeeper.fileops.runlock import EXECUTOR_BUSY, RunLock, lock_path_for
+from vaultkeeper.common.runlock import EXECUTOR_BUSY, RunLock, lock_path_for
 from vaultkeeper.fileops.txlog import TransactionLog
 
 WINDOWS = os.name == "nt"
@@ -436,7 +436,7 @@ def test_a_lock_held_by_another_process_blocks_recovery_until_it_exits(proposer,
     src_dir = Path(mg.__file__).resolve().parents[2]
     holder = subprocess.Popen(
         [sys.executable, "-c",
-         "import sys; from pathlib import Path; from vaultkeeper.fileops.runlock import RunLock\n"
+         "import sys; from pathlib import Path; from vaultkeeper.common.runlock import RunLock\n"
          "with RunLock(Path(sys.argv[1])).held(timeout=5):\n"
          "    print('locked', flush=True); sys.stdin.readline()",
          str(lock_path_for(db_path))],

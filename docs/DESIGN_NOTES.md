@@ -1830,8 +1830,7 @@ source changes**: every check below passed on the first run.
 - **Index storage (Step 2).** A separate SQLite file, outside every allowed root. It is **rebuildable**:
   deleting it loses nothing but time, unlike the transaction log, so the two never share a file.
   - The reviewer verified **sqlite-vec 0.1.9** on Windows with Python 3.12.6 and SQLite 3.45.3: extension
-    loading, vector lookup, rollback, and FTS5. **Linux compatibility is still unverified.** It is not a
-    dependency yet; Step 2 adds it.
+    loading, vector lookup, rollback, and FTS5. Linux was unverified at this point; Step 2 verified it (D23).
 - **License.** The intended project license is **AGPL-3.0**. The owner will add `LICENSE` in Phase 6.
   It is also consistent with PyMuPDF, which is AGPL (or commercial).
 
@@ -1954,3 +1953,133 @@ RAG settings in `common/config.py`. Not built yet: SQLite index, embeddings, ret
     after discovery that also puts mtime back (no comparable ctime there); and edits within one tick of
     the filesystem's timestamp clock. A content hash taken in Step 2 would record what was actually
     indexed, but a hash of a torn read is still a hash of a torn read.
+
+### D23. Local embeddings and the incremental index (Step 2)
+Built: `rag/embed.py` (Ollama client), `rag/store.py` (SQLite index), `rag/indexer.py` (`run_index`). Not
+built yet: retrieval, MCP tools, CLI. `run_index(config, embedder)` is the only entry point so far.
+
+- **Dependency: `sqlite-vec>=0.1.9,<0.2`** (pre-1.0, so a minor version may change its storage).
+  **Verified on both platforms** with disposable databases: extension loading, FTS5 and vec0 writes,
+  k-NN and keyword queries, rollback of mixed writes, dimension and duplicate-rowid errors,
+  `integrity_check`. Windows: Python 3.12.6, SQLite 3.45.3. WSL Ubuntu: Python 3.12.3, SQLite 3.45.1.
+  This closes D21's open question about Linux. `httpx2` is used directly and, as in D18, comes with `openai`.
+- **Moved to `common/`, behavior unchanged:** `runlock.py` (from `fileops/`; it now takes the busy code and
+  a label) and `url_problem` (`common/net.py`, from `agent/llm.py`). RAG does not import File Ops or the agent.
+
+**Embedding client.**
+- **Text must stay on this machine.** `OLLAMA_BASE_URL` must be a loopback address; proxy variables are
+  ignored (`trust_env=False`, or `HTTP_PROXY` would receive every document); redirects are not
+  followed. Configured by `OLLAMA_BASE_URL` and `OLLAMA_EMBEDDING_MODEL`, from an injected mapping (D18).
+- **A loopback daemon can still run a model remotely** (review finding), so the model is checked too:
+  1. by name: only `name`, `namespace/name` and an optional tag. URLs, registry hosts, and the tags `cloud`
+     and `*-cloud` are `EMBED_REMOTE_MODEL` before any request. (This also refuses `hf.co/...` names, which do run
+     locally; `ollama cp` gives such a model a plain name.)
+  2. by asking: before the first document, `/api/show` must name a stored weights format
+     (`details.format`, e.g. `gguf`) and no non-empty `remote_*` field. That catches a plainly named alias of a
+     cloud model. Anything unclear is refused, and the run stops with no document sent. Only the
+     model's name is sent for this.
+  3. **afresh in every run that embeds text**, also on a reused client: `run_index` calls `begin_run()`, which
+     forgets the earlier answer and sends nothing. An earlier draft asked once per client, so a local
+     alias that became remote between two runs got the second run's documents (review finding). A run that
+     embeds nothing still makes no request at all.
+- **Trust boundary: the local Ollama daemon.** VaultKeeper trusts whatever listens on that loopback port to
+  *be* Ollama, to answer `/api/show` truthfully, and not to forward or log text. It can't detect a port that
+  is an SSH tunnel or proxy to another machine, another local program on that port, or a model
+  swapped during a run, after that run's check. Whoever controls the daemon or the port sees indexed text.
+- **Bounds:** chunks per request, bytes **actually sent** (JSON-encoded), bytes received (compressed
+  responses are refused), and **one wall-clock deadline** per request. Default 300 s: the first request
+  loads the model (38 s measured).
+  - The HTTP library's timeouts apply to **each** read, so slow headers plus a slow body could together take
+    far longer than the limit. An earlier draft checked the clock between body pieces, which missed
+    time spent on headers (review finding). Now the request runs on an event loop in one worker thread,
+    where the deadline cancels it at any point: connecting, headers, or body. Tested against a real
+    loopback server, with headers and body each inside the per-read budget but together over it.
+  - *Alternative:* closing the socket from a timer thread. Rejected: that does not reliably interrupt a
+    blocking read on Windows.
+- **Every vector is checked:** count, dimension, real numbers (not bool), finite **as float32** (`1e300` is
+  finite as a double, infinite once stored), and not all zeros (cosine distance is undefined).
+- **Vectors are scaled to length 1 before storage.** sqlite-vec 0.1.9 squares components in float32: against
+  the real library, `3e38`, `1e20` and even `1e19` give NULL distances, and `1e-38` gives `-inf` (review
+  finding). Scaling leaves cosine distances unchanged. **Query vectors must be scaled the same way**
+  (Step 3; `OllamaEmbedder` is the place).
+- **`truncate: false`.** Ollama would otherwise silently embed only the start of a long chunk. Verified: it
+  answers HTTP 400 for the **whole batch**, which becomes `EMBED_REJECTED` for that file.
+- **Task prefix:** documents are embedded as `search_document: …`, as nomic-embed-text is trained.
+  Queries must use `search_query: …` (retrieval step). The prefix is part of the index's identity.
+- **No retries inside the client.** The next run is the retry. Error texts never quote bodies or documents.
+
+**Index.**
+- One SQLite file, `index_db_path` (default `vaultkeeper_index.db` next to the log). Outside every allowed
+  root, checked when the config loads and again, with links resolved, when a run starts.
+  - **Links in folders are followed; a link at the file name is refused** before the lock and before SQLite.
+    The config loader therefore resolves only the *folder* of `index_db_path` and keeps the last component as
+    written. An earlier draft resolved all of it, so a symlink to an empty file was silently followed and that
+    file became the index (review finding). An explicit link whose target is the log or inside an
+    allowed root already fails when the config loads. Once the name is known not to be a link, its spelling
+    (case, 8.3) is canonicalized, so one index has one lock.
+  - A log that **already has that default name** (a valid File Ops-only config) still loads: the inferred
+    index becomes `<log name>.rag-index.db`. An *explicit* conflicting `index_db_path` is still an error.
+  - **The log is protected before SQLite opens anything or the run lock is taken**, and again under the lock.
+    SQLite writes to `-wal`, `-shm` and `-journal` next to a database. In an earlier draft, an index whose
+    `-shm` was a hard link to the transaction log **destroyed the log** (review finding; reproduced on a
+    disposable one). Now none of the index's five files may be, resolve to, or share an on-disk identity
+    with any of the log's five files, under the log's configured or real name. None may be a link (the database's own
+    name included), a folder or a
+    special file, or have a second hard-linked name **at all**, because the same overwrite would hit any
+    other file just as well. What can't be inspected is refused (`INDEX_INVALID_PATH`).
+- `sources` (metadata, hash, pipeline, outcome), `chunks` (text, citation, offsets), `chunks_fts` (FTS5),
+  `chunks_vec` (vec0, cosine), with `rowid = chunk_id` in both. Chunk ids are never reused, so an old id
+  can't come to mean other text. FTS5 keeps its own copy of the text: simpler than an external-content
+  table, whose deletes must repeat the old text exactly.
+- **A cache is rebuilt, not migrated.** Another schema, model, dimension or prefix is `INDEX_INCOMPATIBLE`, and
+  the message says which and what to delete. A file that isn't ours (`application_id`) is `INDEX_FOREIGN_DB`
+  and is **never** suggested for deletion. Both leave the file untouched; WAL is enabled only after acceptance.
+- `synchronous=NORMAL` (the log uses FULL): losing the last commits in a power cut costs a re-index.
+
+**Incremental indexing.** Cheapest sufficient step per file:
+1. metadata and pipeline equal → skipped without opening it. If a scope change gave the file another index
+   folder or relative path, those columns are refreshed, still without reading or embedding
+2. SHA-256 of the bytes equal → metadata refreshed. `extract_bytes()` takes those same bytes, so what is
+   hashed is what is parsed
+3. otherwise extract, chunk, embed in batches, then replace **all** rows of the file in one transaction
+
+- **All of a file's vectors are in memory before its first row is written** (bounded by
+  `max_chunks_per_file`, about 15 MB at the defaults). *Alternative:* write as batches arrive, inside one long
+  transaction (a write lock held across HTTP calls) or into staging tables (cleanup after a crash).
+  Rejected: here a failed or killed run leaves nothing to clean up.
+- **Pipeline:** the extraction version, PyMuPDF's version, and the limits and chunk settings are stored per
+  file, so changing one reprocesses files instead of silently mixing chunk sizes. Request limits are not part.
+- **Transient failures keep the old rows and old metadata**, so the next run tries again. Definite outcomes
+  (`empty`, `malformed`, `too_large`, ...) replace the rows: the old text is no longer in the file.
+- **When a run stops early.** Ollama unreachable, model missing, or bad vectors stop it at once, since
+  every file would fail. A rejected file does not. Server errors (5xx) stop it after three files in a
+  row, so one poisonous file can't block the others. Files already committed stay committed.
+- **Pruning only after a complete discovery** (D22), also when embedding stopped early: a missing file is
+  missing either way. A renamed file is a new path plus a removed one, so it is embedded again.
+- **One run at a time.** `<index>.run.lock` (D16's OS lock, released when a process dies) is held for the
+  whole run; a second run is rejected with `INDEX_BUSY`. It is separate from the batch lock, so
+  indexing and file operations don't block each other.
+
+**Verification (Step 2).** Counts are in the review report.
+- Single-safeguard breakages in a disposable copy (56, then 38 for the review fixes; one is equivalent). Killed processes (mid-embedding and
+  mid-transaction) and overlapping runs (thread and process) are tested for real.
+- **Real Ollama smoke test** (0.40.19, nomic-embed-text, generated sandbox plus two synthetic notes): 34
+  files, 38 chunks, 21.9 s; unchanged rerun 0.1 s with 0 chunks; one edit embedded 1 chunk. A query about
+  "which protocol resends data that got lost" ranks the TCP note first. An over-long chunk is rejected
+  without stopping the run.
+- 60 rewrites of a 97-chunk file: the database levels off (406 KB to 451 KB).
+
+**Open limitations.**
+- A file Ollama rejects stays on its **old** rows and is retried (read, extracted, sent) every run.
+- The **model is identified by name.** If `nomic-embed-text` is re-pulled with other weights, the index must
+  be rebuilt by hand.
+- Skipping trusts metadata, so D22's blind spots apply: a same-size edit that leaves mtime (and, on POSIX,
+  ctime) unchanged is not re-indexed.
+- **While discovery is incomplete, rows of newly excluded files stay.** Retrieval must therefore check every
+  hit against the current scope and exclusions. This is a requirement for Step 3.
+- Deleting rows does not securely erase text from the database file.
+- A link created next to the index **between** the check under the lock and SQLite's own open is not seen
+  (D10's point-in-time limit).
+- FTS5's tokenizer does not segment Chinese or Japanese, so keyword search there matches whole runs.
+- `localhost` costs about 2 s per new connection on this machine (it tries IPv6 first);
+  `http://127.0.0.1:11434` avoids it. One client reuses its connection for a whole run.

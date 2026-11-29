@@ -14,6 +14,8 @@ index_folders:
 # node_modules, AppData, .venv, __pycache__). Relative to each index folder; see DESIGN_NOTES D22.
 index_exclude: []
 
+index_db_path: ../data/vaultkeeper_index.db   # RAG index: rebuildable; OUTSIDE allowed_roots
+
 db_path: ../data/vaultkeeper.db   # transaction log; must be OUTSIDE allowed_roots
 trash_dir_name: .vaultkeeper_trash
 
@@ -45,3 +47,8 @@ rag:
   max_extracted_chars: 2000000 # per file
   chunk_chars: 1200            # hard maximum length of a chunk
   chunk_overlap_chars: 200     # at most half of chunk_chars
+  max_chunks_per_file: 5000
+  embedding_dimensions: 768    # nomic-embed-text; changing it means rebuilding the index
+  embed_batch_size: 8          # chunks per request to Ollama
+  embed_max_request_bytes: 200000
+  embed_timeout_seconds: 300   # per request, in total; the first one loads the model

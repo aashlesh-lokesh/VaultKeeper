@@ -670,3 +670,104 @@ def test_rag_settings_defaults_and_overrides(project: Path):
 )
 def test_invalid_rag_settings(project: Path, extra: str, expected: str):
     assert expected in error_of(write_config(project, MINIMAL + extra))
+
+
+# --- index_db_path -----------------------------------------------------------------------------
+
+
+def test_index_db_path_defaults_to_a_sibling_of_the_log(project: Path):
+    config = load_config(write_config(project, MINIMAL))
+    assert config.index_db_path == (project / "data" / "vaultkeeper_index.db").resolve()
+    assert not (project / "data").exists()
+
+
+def test_index_db_path_resolves_against_the_yaml_folder(project: Path):
+    config = load_config(write_config(project, MINIMAL + "index_db_path: ../cache/rag.db\n"))
+    assert config.index_db_path == (project / "cache" / "rag.db").resolve()
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("null", "index_db_path: must be a non-empty string"),
+        ("5", "index_db_path: must be a non-empty string"),
+        ("../sandbox/i.db", "inside allowed root"),
+        ("../sandbox/../sandbox/x/i.db", "inside allowed root"),
+        ("../data/vaultkeeper.db", "must not share files with db_path"),
+        ("../data/vaultkeeper.db-wal", "must not share files with db_path"),
+        ("../data/vaultkeeper.db.run.lock", "must not share files with db_path"),
+        ("..", "is a directory"),
+    ],
+)
+def test_invalid_index_db_path(project: Path, value: str, expected: str):
+    message = error_of(write_config(project, MINIMAL + f"index_db_path: {value}\n"))
+    assert "index_db_path" in message and expected in message
+
+
+@pytest.mark.parametrize(
+    "log_name", ["vaultkeeper_index.db", "vaultkeeper_index.db-wal", "vaultkeeper_index.db-shm", "vaultkeeper_index.db-journal",
+                 "vaultkeeper_index.db.run.lock"]
+)  # fmt: skip
+def test_a_log_with_the_default_index_name_still_loads_and_gets_another_default(project: Path, log_name: str):
+    """A File Ops-only config was valid before the index existed, so it stays valid."""
+    config = load_config(write_config(project, f"allowed_roots:\n  - ../sandbox\ndb_path: ../data/{log_name}\n"))
+    assert config.db_path == (project / "data" / log_name).resolve()
+    assert config.index_db_path.parent == config.db_path.parent
+    assert not cfg.db_files(config.index_db_path) & cfg.db_files(config.db_path)
+
+
+def test_an_explicit_conflicting_index_path_still_fails(project: Path):
+    text = "allowed_roots:\n  - ../sandbox\ndb_path: ../data/vaultkeeper_index.db\nindex_db_path: ../data/vaultkeeper_index.db\n"
+    assert "must not share files" in error_of(write_config(project, text))
+
+
+def test_a_broken_default_index_location_does_not_break_a_file_ops_config(project: Path):
+    (project / "data" / "vaultkeeper_index.db").mkdir(parents=True)
+    assert load_config(write_config(project, MINIMAL)).index_folders == ()
+
+
+@pytest.mark.parametrize(
+    "key", ["embed_batch_size", "embed_max_request_bytes", "embedding_dimensions", "max_chunks_per_file", "embed_timeout_seconds"]
+)
+def test_embedding_limits_must_be_positive(project: Path, key: str):
+    assert f"rag.{key}" in error_of(write_config(project, MINIMAL + f"rag:\n  {key}: 0\n"))
+
+
+def make_file_symlink(link: Path, target: Path) -> None:
+    try:
+        os.symlink(target, link)
+    except OSError:
+        pytest.skip("symlinks are not permitted on this machine")
+
+
+def test_index_db_path_keeps_its_last_component_unresolved(project: Path, tmp_path: Path):
+    """Whoever uses the path must be able to see that it is a link."""
+    (project / "data").mkdir()
+    target = tmp_path / "target.db"
+    target.write_bytes(b"")
+    make_file_symlink(project / "data" / "i.db", target)
+    config = load_config(write_config(project, MINIMAL + "index_db_path: ../data/i.db\n"))
+    assert config.index_db_path == (project / "data").resolve() / "i.db"
+
+
+@pytest.mark.parametrize("where, expected", [("sandbox/x.db", "inside allowed root"), ("data/vaultkeeper.db", "must not share files")])
+def test_explicit_index_symlink_to_a_forbidden_target_still_fails_to_load(project: Path, where: str, expected: str):
+    for folder in ("data", "sandbox"):
+        (project / folder).mkdir()
+    (project / where).write_bytes(b"")
+    make_file_symlink(project / "data" / "i.db", project / where)
+    assert expected in error_of(write_config(project, MINIMAL + "index_db_path: ../data/i.db\n"))
+
+
+def test_explicit_index_symlink_sitting_in_an_allowed_root_fails_to_load(project: Path, tmp_path: Path):
+    (project / "sandbox").mkdir()
+    make_file_symlink(project / "sandbox" / "i.db", tmp_path / "target.db")
+    assert "inside allowed root" in error_of(write_config(project, MINIMAL + "index_db_path: ../sandbox/i.db\n"))
+
+
+@pytest.mark.parametrize("setting", ["index_db_path", "db_path"])
+def test_a_symlink_loop_is_a_config_error(project: Path, setting: str):
+    (project / "data").mkdir()
+    make_file_symlink(project / "data" / "loop.db", project / "data" / "loop.db")
+    base = "allowed_roots:\n  - ../sandbox\n" + ("db_path: ../data/vk.db\n" if setting == "index_db_path" else "")
+    assert setting in error_of(write_config(project, base + f"{setting}: ../data/loop.db\n"))

@@ -1,4 +1,4 @@
-"""RunLock: proof that a batch run (execute, undo, recovery) is LIVE.
+"""RunLock: proof that a run (batch execute, undo or recovery; RAG indexing) is LIVE.
 
 A batch in state 'executing' could be a run in progress right now, or the leftover of a process
 that died. The log alone cannot tell them apart. Every mutating run therefore holds an exclusive OS
@@ -75,8 +75,10 @@ else:
 
 
 class RunLock:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, busy_code: str = EXECUTOR_BUSY, what: str = "batch run"):
         self.path = Path(path)
+        self._busy_code = busy_code
+        self._what = what
         self._threads = _thread_lock(self.path)
 
     @contextmanager
@@ -85,13 +87,13 @@ class RunLock:
         deadline = None if timeout is None else time.monotonic() + timeout
         got_thread = self._threads.acquire(blocking=False) if timeout is None else self._threads.acquire(timeout=timeout)
         if not got_thread:
-            raise VaultError(EXECUTOR_BUSY, "another batch run is in progress in this process; try again when it has finished")
+            raise VaultError(self._busy_code, f"another {self._what} is in progress in this process; try again when it has finished")
         try:
             fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
             try:
                 while not _try_lock(fd):
                     if deadline is None or time.monotonic() >= deadline:
-                        raise VaultError(EXECUTOR_BUSY, "another process is running a batch right now; try again when it has finished")
+                        raise VaultError(self._busy_code, f"another process has a {self._what} in progress; try again when it has finished")
                     time.sleep(_POLL)
                 try:
                     yield

@@ -43,7 +43,7 @@ from vaultkeeper.common.config import Config, is_within
 from vaultkeeper.common.errors import INVALID_ARGUMENT, VaultError
 from vaultkeeper.common.paths import NOT_FOUND, PathError, PathGuard, SafePath, is_link_stat, is_ordinary_stat
 from vaultkeeper.fileops import fsops
-from vaultkeeper.fileops.runlock import DEFAULT_TIMEOUT, RunLock, lock_path_for
+from vaultkeeper.common.runlock import DEFAULT_TIMEOUT, RunLock, lock_path_for
 from vaultkeeper.fileops.txlog import BATCH_NOT_FOUND, BatchRecord, LazyLog, OperationRecord, TransactionLog
 
 # Whole-call errors

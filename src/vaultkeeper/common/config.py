@@ -35,10 +35,12 @@ ENV_VAR = "VAULTKEEPER_CONFIG"
 # checkout (uv installs it in editable mode), so this is reliable; see DESIGN_NOTES D8.
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_CONFIG_RELATIVE = Path("config") / "config.yaml"
+DEFAULT_INDEX_NAME = "vaultkeeper_index.db"
 
 _TOP_LEVEL_KEYS = {
     "allowed_roots",
     "db_path",
+    "index_db_path",
     "trash_dir_name",
     "index_folders",
     "index_exclude",
@@ -97,6 +99,11 @@ class RagSettings:
     max_extracted_chars: int = 2_000_000  # per file
     chunk_chars: int = 1_200  # hard maximum length of a chunk
     chunk_overlap_chars: int = 200
+    max_chunks_per_file: int = 5_000  # also bounds the vectors held in memory for one file
+    embedding_dimensions: int = 768  # nomic-embed-text
+    embed_batch_size: int = 8  # chunks per request
+    embed_max_request_bytes: int = 200_000
+    embed_timeout_seconds: float = 300.0  # per request, in total; the first one loads the model
 
 
 @dataclass(frozen=True)
@@ -111,6 +118,7 @@ class Config:
     # What RAG may read and search. Independent of allowed_roots, which bounds File Ops only.
     # Empty means indexing is disabled.
     index_folders: tuple[Path, ...] = ()
+    index_db_path: Path | None = None  # load_config always sets it; None means default_index_path()
     index_exclude: tuple[str, ...] = DEFAULT_EXCLUDES  # the defaults plus the config's own patterns
     rag: RagSettings = field(default_factory=RagSettings)
 
@@ -204,7 +212,8 @@ def load_config(path: str | os.PathLike[str] | None = None, *, environ: Mapping[
 
     base_dir = config_path.parent
     roots = _parse_roots("allowed_roots", raw.get("allowed_roots"), base_dir, errors)
-    db_path = _parse_db_path(raw.get("db_path"), base_dir, roots, errors)
+    db_path = _parse_db_path("db_path", raw.get("db_path"), base_dir, roots, errors)
+    index_db_path = _parse_index_db_path(raw, base_dir, roots, db_path, errors)
     trash = _parse_trash_dir_name(raw.get("trash_dir_name", Config.trash_dir_name), errors)
     limits = _parse_section(raw, "limits", Limits, errors)
     agent = _parse_section(raw, "agent", AgentSettings, errors)
@@ -228,6 +237,7 @@ def load_config(path: str | os.PathLike[str] | None = None, *, environ: Mapping[
         agent=agent,
         llm=llm,
         index_folders=tuple(index_folders),
+        index_db_path=index_db_path,
         index_exclude=index_exclude,
         rag=rag,
     )
@@ -299,7 +309,7 @@ def _resolve_yaml_path(label: str, value: Any, base_dir: Path, errors: list[str]
         path = base_dir / path
     try:
         return path.resolve()
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:  # RuntimeError: a symlink loop (before Python 3.13)
         errors.append(f"{label}: '{_printable(value)}' is not a valid path: {exc}")
         return None
 
@@ -391,27 +401,75 @@ def _parse_index_exclude(raw: dict[str, Any], errors: list[str]) -> tuple[str, .
     return (*DEFAULT_EXCLUDES, *extra)
 
 
-def _parse_db_path(value: Any, base_dir: Path, roots: list[Path], errors: list[str]) -> Path | None:
+def _parse_db_path(name: str, value: Any, base_dir: Path, roots: list[Path], errors: list[str]) -> Path | None:
     if value is None:
-        errors.append("db_path: required")
+        errors.append(f"{name}: required")
         return None
-    db_path = _resolve_yaml_path("db_path", value, base_dir, errors)
+    db_path = _resolve_yaml_path(name, value, base_dir, errors)
     if db_path is None:
         return None
     try:
         is_dir = db_path.is_dir()
     except (OSError, ValueError) as exc:
-        errors.append(f"db_path: '{db_path}' cannot be checked: {exc}")
+        errors.append(f"{name}: '{db_path}' cannot be checked: {exc}")
         return None
     if is_dir:
-        errors.append(f"db_path: '{db_path}' is a directory; it must be a file path")
+        errors.append(f"{name}: '{db_path}' is a directory; it must be a file path")
     for root in roots:
         if is_within(db_path, root):
             errors.append(
-                f"db_path: '{db_path}' is inside allowed root '{root}'; the transaction log must live "
-                "outside every allowed root so the agent cannot move or trash it"
+                f"{name}: '{db_path}' is inside allowed root '{root}'; databases must live "
+                "outside every allowed root so the agent cannot move or trash them"
             )
     return db_path
+
+
+def db_file_paths(path: Path) -> list[Path]:
+    """Every file a database at `path` uses: the database, SQLite's side files and the run lock."""
+    return [Path(f"{path}{suffix}") for suffix in ("", "-wal", "-shm", "-journal", ".run.lock")]
+
+
+def db_files(path: Path) -> set[str]:
+    """db_file_paths as comparison keys."""
+    return {_key(p) for p in db_file_paths(path)}
+
+
+def default_index_path(db_path: Path) -> Path:
+    """Next to the log. A log that already uses that name (valid before the index existed) gets an
+    index name derived from its own, which can't collide."""
+    default = db_path.with_name(DEFAULT_INDEX_NAME)
+    if db_files(default) & db_files(db_path):
+        return db_path.with_name(f"{db_path.name}.rag-index.db")
+    return default
+
+
+def _parse_index_db_path(
+    raw: dict[str, Any], base_dir: Path, roots: list[Path], db_path: Path | None, errors: list[str]
+) -> Path | None:
+    if "index_db_path" in raw:
+        value = raw["index_db_path"]
+        if value is None:
+            errors.append("index_db_path: must be a non-empty string (remove it to use the default)")
+            return None
+        resolved = _parse_db_path("index_db_path", value, base_dir, roots, errors)
+        if resolved is None:
+            return None
+        index = _unresolved_name(base_dir / value)  # (an absolute `value` replaces base_dir)
+        for root in roots:
+            if is_within(index, root) and not is_within(resolved, root):  # the latter is already reported
+                errors.append(f"index_db_path: '{index}' is inside allowed root '{root}'")
+        if db_path is not None and (db_files(index) | db_files(resolved)) & db_files(db_path):
+            errors.append(f"index_db_path: '{index}' must not share files with db_path '{db_path}'")
+        return index
+    return None if db_path is None else default_index_path(db_path)
+
+
+def _unresolved_name(path: Path) -> Path:
+    """`path` with its folder resolved but its last component as written. The index must not be a link
+    (store.index_path refuses one), which nobody could see any more after resolving it."""
+    if path.name in ("", ".."):
+        return path.resolve()  # not a file name; resolving names the folder, which is reported or refused
+    return path.parent.resolve() / path.name
 
 
 def folder_name_problem(name: str) -> str | None:

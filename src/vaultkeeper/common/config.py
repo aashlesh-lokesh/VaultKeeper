@@ -5,7 +5,7 @@ Which file is used (first match wins):
   2. the VAULTKEEPER_CONFIG environment variable (relative -> the project root, as in .env.example)
   3. the repository default <project root>/config/config.yaml
 
-Paths *inside* the YAML (allowed_roots, db_path) are resolved against the YAML file's own folder,
+Paths *inside* the YAML (allowed_roots, index_folders, db_path) are resolved against the YAML file's own folder,
 so the result never depends on where a process was started from.
 
 The loader only reads. It never creates sandbox/, data/ or anything else, and it does not require
@@ -27,6 +27,8 @@ from typing import Any
 
 import yaml
 
+from vaultkeeper.common.exclude import DEFAULT_EXCLUDES, pattern_problem
+
 ENV_VAR = "VAULTKEEPER_CONFIG"
 
 # src/vaultkeeper/common/config.py -> parents[3] is the repository root. The project runs from a
@@ -34,9 +36,19 @@ ENV_VAR = "VAULTKEEPER_CONFIG"
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_CONFIG_RELATIVE = Path("config") / "config.yaml"
 
-_TOP_LEVEL_KEYS = {"allowed_roots", "db_path", "trash_dir_name", "limits", "agent", "llm"}
+_TOP_LEVEL_KEYS = {
+    "allowed_roots",
+    "db_path",
+    "trash_dir_name",
+    "index_folders",
+    "index_exclude",
+    "limits",
+    "agent",
+    "llm",
+    "rag",
+}
 # Settings that may be 0. Every other integer setting must be >= 1.
-_ZERO_ALLOWED = {"max_retries"}
+_ZERO_ALLOWED = {"max_retries", "chunk_overlap_chars"}
 
 # Characters Windows forbids in file/folder names, plus device names it reserves (also with any
 # extension, e.g. "CON.txt"). Applied on every OS so a config is portable.
@@ -76,6 +88,18 @@ class LLMSettings:
 
 
 @dataclass(frozen=True)
+class RagSettings:
+    max_scanned_entries: int = 50_000  # directory entries looked at in one discovery, all folders together
+    max_files: int = 5_000  # indexable files returned by one discovery
+    max_file_bytes: int = 20_000_000  # larger source files are never opened
+    max_pdf_pages: int = 2_000
+    max_docx_xml_bytes: int = 50_000_000  # uncompressed size of word/document.xml
+    max_extracted_chars: int = 2_000_000  # per file
+    chunk_chars: int = 1_200  # hard maximum length of a chunk
+    chunk_overlap_chars: int = 200
+
+
+@dataclass(frozen=True)
 class Config:
     config_path: Path  # absolute path of the YAML file that was loaded
     allowed_roots: tuple[Path, ...]  # absolute, resolved; may not exist yet
@@ -84,6 +108,11 @@ class Config:
     limits: Limits = field(default_factory=Limits)
     agent: AgentSettings = field(default_factory=AgentSettings)
     llm: LLMSettings = field(default_factory=LLMSettings)
+    # What RAG may read and search. Independent of allowed_roots, which bounds File Ops only.
+    # Empty means indexing is disabled.
+    index_folders: tuple[Path, ...] = ()
+    index_exclude: tuple[str, ...] = DEFAULT_EXCLUDES  # the defaults plus the config's own patterns
+    rag: RagSettings = field(default_factory=RagSettings)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -174,13 +203,16 @@ def load_config(path: str | os.PathLike[str] | None = None, *, environ: Mapping[
         errors.append(f"{key}: unknown setting")
 
     base_dir = config_path.parent
-    roots = _parse_roots(raw.get("allowed_roots"), base_dir, errors)
+    roots = _parse_roots("allowed_roots", raw.get("allowed_roots"), base_dir, errors)
     db_path = _parse_db_path(raw.get("db_path"), base_dir, roots, errors)
     trash = _parse_trash_dir_name(raw.get("trash_dir_name", Config.trash_dir_name), errors)
     limits = _parse_section(raw, "limits", Limits, errors)
     agent = _parse_section(raw, "agent", AgentSettings, errors)
     llm = _parse_section(raw, "llm", LLMSettings, errors)
-    _check_relationships(limits, llm, errors)
+    index_folders = _parse_index_folders(raw, base_dir, trash, errors)
+    index_exclude = _parse_index_exclude(raw, errors)
+    rag = _parse_section(raw, "rag", RagSettings, errors)
+    _check_relationships(limits, llm, rag, errors)
 
     if errors:
         details = "\n".join(f"  - {e}" for e in errors)
@@ -195,6 +227,9 @@ def load_config(path: str | os.PathLike[str] | None = None, *, environ: Mapping[
         limits=limits,
         agent=agent,
         llm=llm,
+        index_folders=tuple(index_folders),
+        index_exclude=index_exclude,
+        rag=rag,
     )
 
 
@@ -283,21 +318,22 @@ def is_within(path: Path, root: Path) -> bool:
         return False
 
 
-def _parse_roots(value: Any, base_dir: Path, errors: list[str]) -> list[Path]:
+def _parse_roots(name: str, value: Any, base_dir: Path, errors: list[str]) -> list[Path]:
+    """A list of separate, specific folders (allowed_roots or index_folders)."""
     if value is None:
-        errors.append("allowed_roots: required (a list with at least one folder)")
+        errors.append(f"{name}: required (a list with at least one folder)")
         return []
     if not isinstance(value, list):
-        errors.append("allowed_roots: must be a list of folder paths")
+        errors.append(f"{name}: must be a list of folder paths")
         return []
     if not value:
-        errors.append("allowed_roots: must contain at least one folder")
+        errors.append(f"{name}: must contain at least one folder")
         return []
 
     roots: list[Path] = []
     home = Path.home().resolve()
     for i, item in enumerate(value):
-        label = f"allowed_roots[{i}]"
+        label = f"{name}[{i}]"
         root = _resolve_yaml_path(label, item, base_dir, errors)
         if root is None:
             continue
@@ -312,8 +348,47 @@ def _parse_roots(value: Any, base_dir: Path, errors: list[str]) -> list[Path]:
     for i, a in enumerate(roots):
         for b in roots[i + 1 :]:
             if is_within(a, b) or is_within(b, a):
-                errors.append(f"allowed_roots: '{a}' and '{b}' overlap; roots must be separate folders")
+                errors.append(f"{name}: '{a}' and '{b}' overlap; they must be separate folders")
     return roots
+
+
+def _parse_index_folders(raw: dict[str, Any], base_dir: Path, trash_dir_name: str, errors: list[str]) -> list[Path]:
+    """RAG's read/search scope. Omitted: indexing is disabled. It is validated like allowed_roots but
+    independently of them: the two scopes may be equal, overlap, or be unrelated."""
+    if "index_folders" not in raw:
+        return []
+    value = raw["index_folders"]
+    if value is None or not isinstance(value, list):
+        errors.append("index_folders: must be a list of folder paths (remove it to disable indexing)")
+        return []
+    if not value:
+        errors.append("index_folders: must contain at least one folder (remove it to disable indexing)")
+        return []
+    folders = _parse_roots("index_folders", value, base_dir, errors)
+    for folder in folders:
+        if any(part.casefold() == trash_dir_name.casefold() for part in folder.parts):
+            errors.append(f"index_folders: '{folder}' is inside a VaultKeeper trash folder")
+    return folders
+
+
+def _parse_index_exclude(raw: dict[str, Any], errors: list[str]) -> tuple[str, ...]:
+    if "index_exclude" not in raw:
+        return DEFAULT_EXCLUDES
+    value = raw["index_exclude"]
+    if not isinstance(value, list):
+        errors.append("index_exclude: must be a list of patterns (remove it to use only the built-in ones)")
+        return DEFAULT_EXCLUDES
+    extra: list[str] = []
+    for i, pattern in enumerate(value):
+        if not isinstance(pattern, str):
+            errors.append(f"index_exclude[{i}]: must be a string, got {_printable(pattern)}")
+            continue
+        problem = pattern_problem(pattern)
+        if problem:
+            errors.append(f"index_exclude[{i}]: '{_printable(pattern)}' {problem}")
+        else:
+            extra.append(pattern)
+    return (*DEFAULT_EXCLUDES, *extra)
 
 
 def _parse_db_path(value: Any, base_dir: Path, roots: list[Path], errors: list[str]) -> Path | None:
@@ -444,7 +519,7 @@ def _parse_positive_float(label: str, value: Any, errors: list[str]) -> float | 
     return number
 
 
-def _check_relationships(limits: Limits, llm: LLMSettings, errors: list[str]) -> None:
+def _check_relationships(limits: Limits, llm: LLMSettings, rag: RagSettings, errors: list[str]) -> None:
     # _printable: these ints have no upper bound, so never format them with plain f-strings.
     if limits.read_default_chars > limits.read_max_chars:
         errors.append(
@@ -460,4 +535,15 @@ def _check_relationships(limits: Limits, llm: LLMSettings, errors: list[str]) ->
         errors.append(
             f"llm.backoff_base_seconds ({llm.backoff_base_seconds}) must be <= "
             f"llm.backoff_max_seconds ({llm.backoff_max_seconds})"
+        )
+    # Overlap above half a chunk would make each chunk advance very little, multiplying the chunk count.
+    if rag.chunk_overlap_chars * 2 > rag.chunk_chars:
+        errors.append(
+            f"rag.chunk_overlap_chars ({_printable(rag.chunk_overlap_chars)}) must be at most half of "
+            f"rag.chunk_chars ({_printable(rag.chunk_chars)})"
+        )
+    if rag.max_files > rag.max_scanned_entries:
+        errors.append(
+            f"rag.max_files ({_printable(rag.max_files)}) must be <= "
+            f"rag.max_scanned_entries ({_printable(rag.max_scanned_entries)})"
         )

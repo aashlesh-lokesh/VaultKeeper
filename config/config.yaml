@@ -5,6 +5,15 @@
 allowed_roots:
   - ../sandbox                 # every file operation is confined to these folders
 
+# What RAG may read and search. Independent of allowed_roots. Omit it to disable indexing.
+# Development uses synthetic data only; real folders are deferred until after Phase 4.
+index_folders:
+  - ../sandbox
+
+# Extra patterns, on top of the built-in ones (.ssh, .gnupg, .aws, .env, .env.*, .git,
+# node_modules, AppData, .venv, __pycache__). Relative to each index folder; see DESIGN_NOTES D22.
+index_exclude: []
+
 db_path: ../data/vaultkeeper.db   # transaction log; must be OUTSIDE allowed_roots
 trash_dir_name: .vaultkeeper_trash
 
@@ -26,3 +35,13 @@ llm:
   backoff_base_seconds: 1.0
   backoff_max_seconds: 20
   request_timeout_seconds: 60
+
+rag:
+  max_scanned_entries: 50000   # directory entries per discovery, all index folders together
+  max_files: 5000              # indexable files per discovery
+  max_file_bytes: 20000000     # larger source files are never opened
+  max_pdf_pages: 2000
+  max_docx_xml_bytes: 50000000 # uncompressed word/document.xml
+  max_extracted_chars: 2000000 # per file
+  chunk_chars: 1200            # hard maximum length of a chunk
+  chunk_overlap_chars: 200     # at most half of chunk_chars

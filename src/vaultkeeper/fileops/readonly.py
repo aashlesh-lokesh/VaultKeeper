@@ -32,13 +32,19 @@ from vaultkeeper.common.config import Config, folder_name_problem
 from vaultkeeper.common.errors import INVALID_ARGUMENT, VaultError
 from vaultkeeper.common.paths import (
     NOT_A_DIRECTORY,
-    NOT_FOUND,
     PATH_INACCESSIBLE,
-    PROTECTED_PATH,
     PathGuard,
     SafePath,
     is_link_stat,
     is_ordinary_stat,
+)
+from vaultkeeper.common.walk import (
+    identity,
+    iter_names,
+    lstat_child,
+    mark_visited,
+    new_skipped,
+    still_expected_folder,
 )
 
 NOT_A_FILE = "NOT_A_FILE"
@@ -86,26 +92,6 @@ def _entry(path: Path, root: Path, st: os.stat_result) -> dict[str, Any]:
         "size": st.st_size if kind == "file" else None,
         "modified": iso_time(st.st_mtime),
     }
-
-
-def _new_skipped() -> dict[str, int]:
-    # protected: trash; links: symlinks/junctions not descended (search); other: devices, FIFOs,
-    # unknown reparse points; unrepresentable: a name the tools could not accept back as the same
-    # object (subtree skipped too); vanished: disappeared mid-walk; inaccessible: could not be
-    # inspected or opened; changed: a queued folder was replaced before descent.
-    return {
-        "protected": 0,
-        "links": 0,
-        "other": 0,
-        "unrepresentable": 0,
-        "vanished": 0,
-        "inaccessible": 0,
-        "changed": 0,
-    }
-
-
-def _identity(st: os.stat_result) -> tuple[int, int]:
-    return (st.st_dev, st.st_ino)
 
 
 def _sort_key(item: tuple[str, os.stat_result | None]) -> tuple[int, str, str]:
@@ -186,10 +172,10 @@ class ReadOnlyOps:
         """Immediate children of a directory, folders first, then by name (case-insensitive)."""
         folder = self._resolve_dir(path)
         limit = self.limits.max_list_entries
-        skipped = _new_skipped()
+        skipped = new_skipped()
         collected: list[tuple[str, os.stat_result | None]] = []
         truncated = False
-        for name in self._iter_names(folder.path, path, fatal=True, skipped=skipped):
+        for name in iter_names(folder.path, path, fatal=True, skipped=skipped):
             child = folder.path / name
             if self.guard.in_trash(child):
                 skipped["protected"] += 1
@@ -197,7 +183,7 @@ class ReadOnlyOps:
             if folder_name_problem(name):  # could not be passed back to the tools as the same object
                 skipped["unrepresentable"] += 1
                 continue
-            st = self._lstat_child(child, skipped)
+            st = lstat_child(child, skipped)
             if st is None:
                 continue
             if len(collected) == limit:  # one more real entry exists beyond the cap
@@ -264,13 +250,13 @@ class ReadOnlyOps:
         max_results = self.limits.max_search_results
         max_scanned = self.limits.max_search_scanned
         matches: list[dict[str, Any]] = []
-        skipped = _new_skipped()
+        skipped = new_skipped()
         scanned = 0
         stopped_by: str | None = None
 
         visited: set[tuple[int, int]] = set()
         scope_st = self._stat(scope)
-        self._mark_visited(_identity(scope_st), visited)
+        mark_visited(identity(scope_st), visited)
         # Each queued folder carries the identity it had when it was found, so it can be
         # revalidated right before descent. The scope was just validated by resolve_read.
         stack: list[tuple[Path, tuple[int, int] | None]] = [(scope.path, None)]
@@ -278,10 +264,10 @@ class ReadOnlyOps:
         while stack and stopped_by is None:
             folder, expected = stack.pop()
             is_scope = expected is None
-            if not is_scope and not self._still_expected_folder(folder, expected, skipped):
+            if not is_scope and not still_expected_folder(self.guard, folder, expected, skipped):
                 continue
             subdirs: list[tuple[str, Path, tuple[int, int]]] = []
-            for name in self._iter_names(folder, path or ".", fatal=is_scope, skipped=skipped):
+            for name in iter_names(folder, path or ".", fatal=is_scope, skipped=skipped):
                 if scanned == max_scanned:  # another entry exists but the budget is spent
                     stopped_by = "max_search_scanned"
                     break
@@ -293,7 +279,7 @@ class ReadOnlyOps:
                 if folder_name_problem(name):  # unrepresentable: skipped together with its subtree
                     skipped["unrepresentable"] += 1
                     continue
-                st = self._lstat_child(child, skipped)
+                st = lstat_child(child, skipped)
                 if st is None:
                     continue
                 if is_link_stat(st):
@@ -311,11 +297,11 @@ class ReadOnlyOps:
                         break
                     matches.append(_entry(child, scope.root, st))
                 if is_dir:
-                    subdirs.append((name, child, _identity(st)))
+                    subdirs.append((name, child, identity(st)))
             if stopped_by is None:
                 # Depth-first, alphabetical: push in reverse so the first name is popped first.
                 for _name, child, ident in sorted(subdirs, key=lambda s: (s[0].casefold(), s[0]), reverse=True):
-                    if self._mark_visited(ident, visited):
+                    if mark_visited(ident, visited):
                         stack.append((child, ident))
 
         matches.sort(key=lambda e: (e["rel"].casefold(), e["rel"]))  # display order
@@ -440,79 +426,6 @@ class ReadOnlyOps:
             return os.stat(target.path)
         except OSError as exc:
             raise VaultError(PATH_INACCESSIBLE, f"cannot inspect '{target.rel}': {exc.strerror or exc}") from exc
-
-    @staticmethod
-    def _iter_names(folder: Path, shown: str, *, fatal: bool, skipped: dict[str, int]):
-        """Yield child names one at a time (so callers can stop at their budget). A failure to open
-        the requested folder is fatal; a subfolder that vanishes or is unreadable is skipped."""
-        try:
-            it = os.scandir(folder)
-        except FileNotFoundError as exc:
-            if fatal:
-                raise VaultError(PATH_INACCESSIBLE, f"'{shown}' disappeared while being listed") from exc
-            skipped["vanished"] += 1
-            return
-        except OSError as exc:
-            if fatal:
-                raise VaultError(PATH_INACCESSIBLE, f"cannot list '{shown}': {exc.strerror or exc}") from exc
-            skipped["inaccessible"] += 1
-            return
-        with it:
-            while True:
-                try:
-                    entry = next(it)
-                except StopIteration:
-                    return
-                except OSError:
-                    skipped["inaccessible"] += 1
-                    return
-                yield entry.name
-
-    @staticmethod
-    def _lstat_child(child: Path, skipped: dict[str, int]) -> os.stat_result | None:
-        try:
-            return os.lstat(child)
-        except FileNotFoundError:
-            skipped["vanished"] += 1
-        except OSError:
-            skipped["inaccessible"] += 1
-        return None
-
-    @staticmethod
-    def _mark_visited(ident: tuple[int, int], visited: set[tuple[int, int]]) -> bool:
-        """Record a directory's identity; False if it was already visited. Inode 0 means the
-        filesystem gives no identity, in which case we rely on never following links."""
-        if not ident[1]:
-            return True
-        if ident in visited:
-            return False
-        visited.add(ident)
-        return True
-
-    def _still_expected_folder(self, folder: Path, expected: tuple[int, int], skipped: dict[str, int]) -> bool:
-        """Revalidate a queued folder immediately before descending into it. Between queueing and
-        descent it may have vanished, become unreadable, or been replaced (by a file, a link, a
-        different folder, or because an ancestor became a link). This narrows, but cannot close,
-        the window between a check and the following scandir (see D10's point-in-time limits)."""
-        try:
-            current = self.guard.resolve_read(str(folder))  # containment, trash, link resolution
-        except VaultError as exc:
-            bucket = {NOT_FOUND: "vanished", PATH_INACCESSIBLE: "inaccessible", PROTECTED_PATH: "protected"}
-            skipped[bucket.get(exc.code, "changed")] += 1
-            return False
-        if os.path.normcase(str(current.path)) != os.path.normcase(str(folder)):
-            skipped["changed"] += 1  # resolves somewhere else now (e.g. an ancestor became a link)
-            return False
-        st = self._lstat_child(folder, skipped)
-        if st is None:
-            return False
-        if is_link_stat(st) or not is_ordinary_stat(st) or not stat.S_ISDIR(st.st_mode):
-            skipped["changed"] += 1
-            return False
-        if expected[1] and _identity(st) != expected:
-            skipped["changed"] += 1  # same name, different folder
-            return False
-        return True
 
 
 def _decode_utf8(data: bytes, *, final: bool) -> tuple[str, bool]:

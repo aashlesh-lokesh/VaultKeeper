@@ -574,3 +574,99 @@ def test_explicit_null_section_is_rejected(project: Path, section: str, form: st
 def test_omitted_sections_still_use_defaults(project: Path):
     config = load_config(write_config(project, MINIMAL))
     assert (config.limits, config.agent, config.llm) == (Limits(), AgentSettings(), LLMSettings())
+
+
+# --- RAG scope: index_folders, index_exclude, rag ----------------------------------------------
+
+
+def test_indexing_is_disabled_when_index_folders_is_omitted(project: Path):
+    assert load_config(write_config(project, MINIMAL)).index_folders == ()
+
+
+def test_index_folders_resolve_against_yaml_folder_and_are_independent_of_allowed_roots(project: Path):
+    config = load_config(write_config(project, MINIMAL + "index_folders:\n  - ../papers\n  - ../sandbox\n"))
+    assert config.index_folders == ((project / "papers").resolve(), (project / "sandbox").resolve())
+    assert config.allowed_roots == ((project / "sandbox").resolve(),)
+    assert not (project / "papers").exists()  # loading creates nothing
+
+
+def test_index_folder_may_contain_or_sit_inside_an_allowed_root(project: Path):
+    config = load_config(write_config(project, MINIMAL + "index_folders:\n  - ../sandbox/Docs\n"))
+    assert config.index_folders == ((project / "sandbox" / "Docs").resolve(),)
+    config = load_config(write_config(project, MINIMAL + "index_folders:\n  - ..\n"))
+    assert config.index_folders == (project.resolve(),)
+
+
+def test_repository_config_points_both_scopes_at_the_sandbox_only():
+    config = load_config()
+    sandbox = (cfg.PROJECT_ROOT / "sandbox").resolve()
+    assert config.index_folders == (sandbox,) and config.allowed_roots == (sandbox,)
+
+
+@pytest.mark.parametrize(
+    "yaml_value, expected",
+    [
+        ("null", "index_folders: must be a list"),
+        ("[]", "index_folders: must contain at least one folder (remove it to disable indexing)"),
+        ("../x", "index_folders: must be a list"),
+        ("[5]", "index_folders[0]: must be a non-empty string"),
+        ('["a\\0b"]', "index_folders[0]"),
+        ("[../a, ../a/b]", "overlap"),
+        ("[../a, ../a]", "overlap"),
+        ("[../sandbox/.vaultkeeper_trash]", "trash"),
+        ("[../sandbox/.vaultkeeper_trash/x]", "trash"),
+    ],
+)
+def test_invalid_index_folders(project: Path, yaml_value: str, expected: str):
+    path = write_config(project, MINIMAL + f"index_folders: {yaml_value}\n")
+    assert expected in error_of(path)
+
+
+def test_drive_root_and_home_are_rejected_as_index_folders(project: Path, tmp_path: Path, monkeypatch):
+    drive = Path(tmp_path.anchor).as_posix()
+    assert "drive root" in error_of(write_config(project, MINIMAL + f"index_folders: ['{drive}']\n"))
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    assert "home folder" in error_of(write_config(project, MINIMAL + f"index_folders: ['{home.as_posix()}']\n"))
+
+
+def test_index_exclude_adds_to_the_defaults(project: Path):
+    assert load_config(write_config(project, MINIMAL)).index_exclude == cfg.DEFAULT_EXCLUDES
+    config = load_config(write_config(project, MINIMAL + "index_exclude: ['drafts/**', '*.old.txt']\n"))
+    assert config.index_exclude == (*cfg.DEFAULT_EXCLUDES, "drafts/**", "*.old.txt")
+
+
+@pytest.mark.parametrize(
+    "yaml_value, expected",
+    [
+        ("null", "index_exclude: must be a list"),
+        ("drafts", "index_exclude: must be a list"),
+        ("[5]", "index_exclude[0]: must be a string"),
+        ("[ok, '/etc/**']", "index_exclude[1]"),
+    ],
+)
+def test_invalid_index_exclude(project: Path, yaml_value: str, expected: str):
+    assert expected in error_of(write_config(project, MINIMAL + f"index_exclude: {yaml_value}\n"))
+
+
+def test_rag_settings_defaults_and_overrides(project: Path):
+    assert load_config(write_config(project, MINIMAL)).rag == cfg.RagSettings()
+    config = load_config(write_config(project, MINIMAL + "rag:\n  chunk_chars: 50\n  chunk_overlap_chars: 0\n"))
+    assert (config.rag.chunk_chars, config.rag.chunk_overlap_chars) == (50, 0)
+
+
+@pytest.mark.parametrize(
+    "extra, expected",
+    [
+        ("rag: null\n", "rag: must be a mapping"),
+        ("rag:\n  chunk_char: 5\n", "rag.chunk_char: unknown setting"),
+        ("rag:\n  chunk_chars: 0\n", "rag.chunk_chars: must be at least 1"),
+        ("rag:\n  max_file_bytes: 1.5\n", "rag.max_file_bytes: must be a whole number"),
+        ("rag:\n  chunk_chars: 100\n  chunk_overlap_chars: 51\n", "at most half"),
+        ("rag:\n  max_files: 10\n  max_scanned_entries: 9\n", "rag.max_files"),
+        ("rag:\n  chunk_overlap_chars: 0x" + "f" * 5000 + "\n", "at most half"),
+    ],
+)
+def test_invalid_rag_settings(project: Path, extra: str, expected: str):
+    assert expected in error_of(write_config(project, MINIMAL + extra))

@@ -1814,3 +1814,143 @@ source changes**: every check below passed on the first run.
      - Links are refused for mutation.
      - Paths are re-resolved immediately before each operation, and no-overwrite primitives turn
        the remaining race into a clean failure (D10, D15).
+
+## Phase 2: RAG server
+
+### D21. Phase 2 decisions agreed before coding
+- **RAG's read/search scope is separate from File Ops' scope.** `index_folders` says what RAG may read;
+  `allowed_roots` says what File Ops may touch. Neither implies the other, so "search my papers" never
+  has to grant the power to move them. Each scope has its own `PathGuard`.
+  - **Development uses synthetic data only.** The checked-in config points both scopes at the generated
+    sandbox. Indexing real folders is deferred until after Phase 4, when the Shield exists.
+- **What may leave the machine (a later step, the CLI).** The CLI may send **bounded excerpts, file paths
+  and citation metadata** to the configured primary and fallback providers (Groq, Gemini). The excerpt
+  limits must be configurable. Free-tier services may retain or use submitted data depending on their
+  terms and settings, which is another reason for synthetic data until then. Embeddings are local (Ollama).
+- **Index storage (Step 2).** A separate SQLite file, outside every allowed root. It is **rebuildable**:
+  deleting it loses nothing but time, unlike the transaction log, so the two never share a file.
+  - The reviewer verified **sqlite-vec 0.1.9** on Windows with Python 3.12.6 and SQLite 3.45.3: extension
+    loading, vector lookup, rollback, and FTS5. **Linux compatibility is still unverified.** It is not a
+    dependency yet; Step 2 adds it.
+- **License.** The intended project license is **AGPL-3.0**. The owner will add `LICENSE` in Phase 6.
+  It is also consistent with PyMuPDF, which is AGPL (or commercial).
+
+### D22. RAG scope, discovery, extraction and chunking (Step 1)
+Built: `common/exclude.py`, `common/walk.py`, `rag/sources.py`, `rag/extract.py`, `rag/chunk.py`, and the
+RAG settings in `common/config.py`. Not built yet: SQLite index, embeddings, retrieval, MCP tools, CLI.
+
+- **Dependency: `pymupdf>=1.28.2,<2`.** PyMuPDF was approved; its **2.x is not what was approved**.
+  `uv add pymupdf` resolved 2.2, which requires onnxruntime, numpy, networkx, protobuf, psutil and more.
+  That breaks the spec's "no heavy dependencies" on an 8 GB laptop. 1.28.2 has **no** dependencies.
+  Moving to 2.x needs a deliberate decision. (`uv lock` also rewrote two `uvicorn` markers for
+  `emscripten`; no installed version changed.)
+- **Config.**
+  - `index_folders` (optional): omitted means indexing is **disabled** (`IndexScope` raises `INDEX_DISABLED`).
+    `null` and `[]` are errors, as elsewhere (D8). Entries resolve against the YAML's folder and get the
+    `allowed_roots` checks: no drive root, no home folder, no overlap with each other. They **may** equal,
+    contain, or sit inside an allowed root. A folder inside a VaultKeeper trash is refused.
+  - `index_exclude` (optional) **adds to** built-in patterns and cannot remove them:
+    `.ssh .gnupg .aws .env .env.* .git node_modules AppData .venv __pycache__`. *Alternative:* the list
+    replaces the defaults. Rejected: adding one pattern would silently drop the protection of secrets.
+    The escape hatch is explicit: patterns start *below* an index folder, so a folder inside `AppData`
+    can be listed itself.
+  - `rag` section: the limits listed in `config.yaml`. `chunk_overlap_chars` must be at most half of
+    `chunk_chars`, so every chunk makes real progress; `max_files <= max_scanned_entries`.
+- **Exclusion patterns** (matched against the path relative to the index folder, per component):
+  - a bare name (`node_modules`) matches at **any depth**, root level included
+  - a pattern with a slash is **anchored** at the index folder; `**` is zero or more components, so
+    `**/.env` covers root-level and nested files, and `**/.ssh/**` also matches `.ssh` **itself**. That is
+    what lets the walk prune it before descent
+  - `*`, `?`, `[...]` stay within a component; matching ignores case on every OS and normalizes to NFC
+  - negation (`!x`), absolute patterns, `..` and `a/**b` are config errors
+  - *Why not stdlib:* `PurePath.full_match` needs Python 3.13, and `fnmatch` alone lets `*` cross
+    slashes. The matcher tracks a set of positions, so many `**` cannot become exponential.
+- **Discovery reuses Phase 1's path safety.** The walk helpers moved unchanged from `readonly.py` to
+  `common/walk.py` (D11's policy), so File Ops search and RAG share one implementation. Order per entry:
+  trash (by name, **at any depth**, since an index folder may contain an allowed root with its own
+  trash), exclusions, name rules, `lstat`, links, special entries, then folder or supported file.
+  **The first three are decided by name alone, before the entry is inspected.** Every skip is counted.
+  - **The configured scope is preserved.** `load_config()` resolves each index folder, so at
+    `IndexScope` construction each must still resolve **to itself**. If it, or a folder above it, became a
+    junction or symlink in between, the scope is refused (`ROOT_UNAVAILABLE`) before anything is listed. An
+    earlier draft let `PathGuard` follow the new link and indexed its target (review finding). A folder that
+    was *already* a link when the config was loaded means its target, as before. The index folder is
+    re-checked again when each walk starts. File Ops' own `PathGuard` is unaffected.
+    **Accepted:** an index folder replaced by another *ordinary* directory at the same canonical path. The
+    scope is configured as a path, and `load_config()` records no directory identity (the folder may not
+    exist yet), so whatever ordinary folder is there when the scope is built is the configured one.
+  - `complete` is false if a budget stopped the walk **or** anything vanished, changed or was unreadable.
+    Step 2 must not read "missing from an incomplete discovery" as "deleted".
+- **The verified open (`read_source`)** re-checks everything and opens nothing until all of it passes:
+  containment in the index scope (links resolved), trash, exclusions, the canonical path is still the
+  discovered one, ordinary regular file, same `(st_dev, st_ino)`, unmodified since discovery, size. Then it checks
+  type, identity and version **again on the open handle**, so a swap or edit between the check and the
+  open is caught. POSIX adds `O_NOFOLLOW` and `O_NONBLOCK`.
+  - **Changes visible in filesystem metadata are detected; others are not.** After the last byte, the handle's size, mtime and ctime must equal what they
+    were before the first, and exactly that many bytes must have been read. Otherwise the result is
+    `SOURCE_CHANGED`, which is retryable: discover again. An earlier draft returned `aaaaaaaa22222222`, a
+    text that never existed, when a file was rewritten in place between two reads (review finding).
+  - **Discovery vs. handle compares size and mtime, plus ctime on POSIX only.** On Windows (Python
+    3.12.6) `lstat`'s ctime is the creation time while `fstat`'s is the NTFS change time, so comparing them
+    would reject stable files. Before vs. after the read both come from `fstat`, so ctime counts everywhere
+    there, and a writer that puts mtime back during the read is still caught.
+- **Extraction outcomes are explicit:** `ok`, `empty`, `malformed`, `not_text`, `encrypted`, `too_large`,
+  `unavailable`. `extract()` does not raise for a bad document. A file yields **all** of its text or
+  none: hitting a limit is `too_large`, never a silent cut. `lossy` marks usable but possibly incomplete
+  text (invalid UTF-8 replaced, a damaged PDF repaired). Details never quote the document.
+  - **PDF:** PyMuPDF from memory, per page. Checked because they were observed: PyMuPDF opens **HTML**
+    as a document even with `filetype="pdf"` (hence `is_pdf`), and it "repairs" a cut-off PDF into
+    blank pages (hence `malformed`, not `empty`). Its diagnostics are switched off, because stdout will
+    carry MCP. Ligatures are expanded so "office" stays searchable.
+  - **DOCX:** stdlib only. One part (`word/document.xml`), streamed from the ZIP through `expat` without
+    building a tree. Bounded by ZIP entry count (counted before `zipfile` parses them), declared **and**
+    actual decompressed size, XML depth, and text length. **Any DTD is refused**, which rules out entity
+    expansion and external entities. Tracked deletions, moved-away text, field codes and the duplicate
+    `mc:Fallback` copy are left out.
+  - **Markdown/text:** UTF-8 only (BOM stripped). NUL means `not_text`, the D11 rule.
+- **Citations** are reproducible from the file alone:
+
+  | Format | Number |
+  |---|---|
+  | PDF | 1-based page; a chunk **never crosses a page** |
+  | DOCX | 1-based position among the **extracted** paragraphs, in document order (below) |
+  | MD, TXT | 1-based line; `\n`, `\r\n` and `\r` end a line, as in editors (not U+2028 etc.) |
+
+  **DOCX numbering.** Paragraph N is the Nth `<w:p>` that extraction keeps, by the position of its start
+  tag. Empty, table-cell and text-box paragraphs count; a text box's paragraphs follow the paragraph it is
+  anchored in. Paragraphs inside **ignored** content take no number: `mc:Fallback` (a duplicate of
+  `mc:Choice`), `w:del` and `w:moveFrom`. So N can differ from a raw count of `<w:p>` in the XML, and it is
+  not a number Word displays. `max_extracted_chars` counts exactly the text produced, including one
+  separator *between* paragraphs (an earlier draft also charged one for the first paragraph).
+
+  DOCX and text chunks may span several units, so a citation is a range (`paragraphs 4-9`). *Alternative:*
+  one paragraph per chunk. Rejected: many paragraphs are a few words, too little to embed usefully.
+- **Chunking.** At most `chunk_chars` characters, ending after a line break if there is one in the chunk's
+  tail, else after a space, else at the limit. The next chunk starts `chunk_overlap_chars` before that cut,
+  less any whitespace trimmed there. A chunk's text is exactly `block.text[char_start:char_end]`, so
+  nothing is rewritten, and blank edges are trimmed so blank lines are not cited. The random-text test
+  caught a draft that emitted small chunks wholly contained in the next one. Chunks are lazy, for batching.
+- **Verification (Step 1).**
+  - Windows, Python 3.12.6: 1124 passed, 17 skipped (full suite). Skips are symlink, 8.3-name, FIFO and POSIX
+    tests that need another OS or privilege.
+  - Linux (WSL Ubuntu, Python 3.12.3, wheels in a disposable folder): the config, path, read-only, exclusion
+    and RAG tests: 632 passed, 23 skipped (all Windows-only), including the symlink and FIFO cases skipped on Windows. The other Phase 1
+    modules were not run there.
+  - 50 single-safeguard breakages in a disposable copy each make a test fail.
+  - A disposable generated sandbox: 32 supported files, 30 `ok`, 1 `empty` (the 0-byte file), 1 `malformed` (the
+    Office lock-file placeholder).
+- **Open limitations.**
+  - **PDF memory is not hard-bounded.** File size, pages and text are limited, but MuPDF is native code
+    parsing untrusted input in-process: a compressed bomb on one page can use a lot of memory before
+    the text check, and a MuPDF bug could crash the process. A resource-limited subprocess would contain it.
+  - **Hard links** inside an index folder to files outside it can't be told apart from ordinary files.
+  - DOCX headers, footers, footnotes, comments and a main part under another name are not read. Text
+    files in other encodings than UTF-8 are lossy. Scanned PDFs are `empty` (OCR is a later stretch).
+  - The exclusions work by **name**. A secret in `notes.txt` is indexed; that is what `index_folders` is for.
+  - Files replaced or edited between discovery and reading are `unavailable` for that run.
+  - **Change detection is only as good as the metadata the OS reports**, so `read_source` does not guarantee
+    a consistent snapshot: a write that leaves size, mtime and ctime as they were goes unseen. Known cases: writes through a memory map on
+    Windows (measured: size, mtime and ctime did not move while mapped); on Windows, a same-size edit
+    after discovery that also puts mtime back (no comparable ctime there); and edits within one tick of
+    the filesystem's timestamp clock. A content hash taken in Step 2 would record what was actually
+    indexed, but a hash of a torn read is still a hash of a torn read.

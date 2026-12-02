@@ -1,4 +1,4 @@
-"""The Phase 1 agent loop and its approval gate (D19).
+"""The agent loop, its approval gate (D19), and routing of document questions (D25).
 
 The model decides WHAT to propose; only the user's explicit "y" at a prompt shown by this code makes
 anything change on disk:
@@ -10,6 +10,7 @@ anything change on disk:
   - undo_batch with dry_run=true (a prediction) is dispatched. Any other undo request from the
     model goes through the same CLI flow as the local `undo <batch_id>` command: dry-run preview,
     y/n, then the real undo.
+search_documents and get_chunk go to the RAG server; its indexing tools are the user's commands only.
 Every tool call gets exactly one tool message with its own call id, in order. Malformed arguments and
 unknown tools get an error result and are not dispatched. Each tool message fits in
 agent.max_tool_result_chars, truncation marker included, and each user turn makes at most
@@ -28,7 +29,7 @@ from typing import Any, Protocol
 from rich.console import Console
 from rich.text import Text
 
-from vaultkeeper.agent import preview
+from vaultkeeper.agent import citations, documents, preview
 from vaultkeeper.agent.llm import ChatResult, ToolCall
 from vaultkeeper.agent.preview import PathDisplay, lit, literal, message_text
 from vaultkeeper.agent.session import ToolOutcome, openai_tools
@@ -37,6 +38,10 @@ from vaultkeeper.common.errors import VaultError
 
 BATCH_ID = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{4,}$")
 HIDDEN_FROM_MODEL = frozenset({"execute_batch"})  # the CLI calls it, only after approval
+# The only RAG tools the model is given. Indexing reads every document and writes the index, so it is
+# started by the user (the `index` command), never by the model.
+RAG_FOR_MODEL = frozenset({"search_documents", "get_chunk"})
+RAG_FOR_USER = frozenset({"index_folders", "index_status"})
 UNDO_ARGUMENTS = frozenset({"batch_id", "dry_run"})
 YES = frozenset({"y", "yes"})
 HISTORY_DEFAULT = 10
@@ -46,6 +51,8 @@ HISTORY_USAGE = "usage: history [N]   (N: a whole number from 1 to 1000)"
 HELP = """\
 Type a request in plain language, or one of these commands:
   history [N]          show the N most recent batches (default 10)
+  index                update the document index (new and changed files are read and embedded)
+  index status         describe the document index
   undo <batch_id>      preview undoing a batch, then confirm (also /undo)
   help                 this text
   exit / quit          leave (also Ctrl+D or Ctrl+C at the prompt)"""
@@ -135,11 +142,20 @@ class Agent:
     read_line: Callable[[str], str]  # blocking input; may raise EOFError / KeyboardInterrupt
     system_prompt: str = ""
     messages: list[dict[str, Any]] = field(default_factory=list)
+    rag: ToolBackend | None = None  # the RAG server, when index_folders is configured
+    rag_tools: Sequence[Any] = ()
 
     def __post_init__(self) -> None:
         self.mutations = 0  # execute_batch / real undo_batch calls sent to the server (before the call)
         self.server_tools = {t.name for t in self.tools}
-        self.model_tools = openai_tools(self.tools, hidden=HIDDEN_FROM_MODEL)
+        offered = [t for t in self.rag_tools if t.name in RAG_FOR_MODEL] if self.rag is not None else []
+        # Routing is decided here, once, by name: a File Ops name never reaches RAG and the other way round.
+        self.rag_routes = {t.name for t in offered}
+        if self.rag_routes & self.server_tools:
+            raise ValueError(f"tool names offered by both servers: {sorted(self.rag_routes & self.server_tools)}")
+        self.model_tools = openai_tools(self.tools, hidden=HIDDEN_FROM_MODEL) + openai_tools(offered)
+        self.delivered = citations.Delivered()  # every passage the model was given, for checking citations
+        self._used_documents = False
         self.paths = PathDisplay(self.config.allowed_roots)
         self.budget = self.config.agent.max_tool_result_chars
         self.max_rounds = self.config.agent.max_tool_rounds
@@ -191,6 +207,9 @@ class Agent:
             else:
                 await self.history(int(words[1]) if len(words) == 2 else HISTORY_DEFAULT)
             return True
+        if head in ("index", "/index") and (len(words) == 1 or (len(words) == 2 and words[1].lower() == "status")):
+            await self.index(status=len(words) == 2)
+            return True
         if head == "/undo" or (head == "undo" and len(words) == 2 and BATCH_ID.match(words[1])):
             if len(words) != 2:
                 self.console.print(Text("usage: undo <batch_id>", style="yellow"))
@@ -236,21 +255,40 @@ class Agent:
         self.console.print(preview.undo_view(real.data, self.paths, self.console))
         return {"batch_id": batch_id, "user_approval": "approved", "undo_result": real.data}
 
+    async def index(self, *, status: bool) -> None:
+        """The user's indexing commands: the RAG server's own tools, called by the CLI, never by the model."""
+        if self.rag is None:
+            self.console.print(Text("Document search is not configured: add index_folders to the config file.", style="yellow"))
+            return
+        if not status:
+            self.console.print(Text("Indexing: new and changed files are read and embedded locally. This can take a while...", style="dim"))
+        outcome = await self.rag.call("index_status" if status else "index_folders", {})
+        if not outcome.ok or outcome.data is None:
+            self._error(outcome.text)
+            return
+        self.console.print(preview.index_status_view(outcome.data) if status else preview.index_report_view(outcome.data))
+
     # -- a chat turn --------------------------------------------------------------------------------------------
 
     async def turn(self, text: str) -> None:
         self.messages.append({"role": "user", "content": text})
+        self._used_documents = False
+        said: list[citations.Message] = []
         for _ in range(self.max_rounds):
+            seen = self.delivered.seen()  # the passages this request's conversation holds, and no later ones
             try:
                 result = await self.llm.chat(self.messages, self.model_tools)
             except VaultError as exc:  # LLMUnavailable, LLMRequestInvalid: already sanitized
                 self._error(str(exc))
+                self._check_citations(said, unfinished=True)  # text shown before the failure still gets checked
                 return
             self.messages.append(result.message())
             if result.content:
+                said.append((result.content, seen))
                 self.console.print(message_text(result.content))
             self.console.print(Text.assemble(("via ", "dim"), lit(result.provider, "dim"), (" · ", "dim"), lit(result.model, "dim")))
             if not result.tool_calls:
+                self._check_citations(said, unfinished=False)
                 return
             for call in result.tool_calls:
                 content = await self._run_call(call)
@@ -259,6 +297,16 @@ class Agent:
             Text(f"Stopped: the assistant used {self.max_rounds} tool rounds for this request (agent.max_tool_rounds). "
                  "Nothing further was run; you can ask it to continue.", style="yellow")
         )
+        self._check_citations(said, unfinished=True)
+
+    def _check_citations(self, said: list[citations.Message], *, unfinished: bool) -> None:
+        """Check every piece of assistant text shown in this turn, however the turn ended, each against the
+        passages its own request had."""
+        if not said:
+            return
+        note = citations.review(said, self.delivered, used_documents=self._used_documents, unfinished=unfinished)
+        if note is not None:
+            self.console.print(note)
 
     @staticmethod
     def _unfinished(exc: BaseException, *, mutated: bool) -> str:
@@ -284,8 +332,13 @@ class Agent:
 
     async def _dispatch(self, call: ToolCall) -> str:
         name = call.name
+        if name in RAG_FOR_USER:
+            return (f"USER_ONLY: {name} is not available to the assistant and was not called. Only the user starts "
+                    "indexing, with the `index` command; suggest it if the index is missing or out of date.")
+        if name in self.rag_routes:
+            return await self._documents(name, call.arguments)
         if name not in self.server_tools:
-            available = ", ".join(sorted(self.server_tools - HIDDEN_FROM_MODEL))
+            available = ", ".join(sorted((self.server_tools - HIDDEN_FROM_MODEL) | self.rag_routes))
             return f"UNKNOWN_TOOL: there is no tool named {name!r}; it was not called. Available tools: {available}"
         args = parse_arguments(call.arguments)
         if isinstance(args, str):
@@ -299,6 +352,39 @@ class Agent:
         if name == "propose_batch" and outcome.ok:
             return _json(await self._approve(outcome.data))
         return outcome.text
+
+    async def _documents(self, name: str, raw: str) -> str:
+        """A RAG call from the model. The reply is rebuilt to fit the budget as valid JSON (documents.py)."""
+        self._used_documents = True  # even if the call fails: the answer may still claim document facts
+        args = parse_arguments(raw)
+        if isinstance(args, str):
+            return f"INVALID_ARGUMENTS: {args}; {name} was not called. Send the arguments as one JSON object."
+        assert self.rag is not None
+        self.console.print(Text.assemble(("· ", "dim"), lit(name, "dim")))
+        outcome = await self.rag.call(name, args)
+        if not outcome.ok or outcome.data is None:
+            return documents.error_text(outcome.text)
+        if name == "search_documents":
+            refs = self.delivered.tentative(list(outcome.data.get("results") or []))
+            payload = documents.search_payload(outcome.data, self.budget, refs)
+        else:
+            (ref,) = self.delivered.tentative([outcome.data])
+            payload = documents.chunk_payload(outcome.data, self.budget, ref)
+        self.delivered.record(payload)  # only what was actually sent becomes citeable
+        self._show_sources(payload)
+        return payload
+
+    def _show_sources(self, payload: str) -> None:
+        """The exact sources the model was given, printed by the CLI itself, so the user can check the
+        assistant's citations: a model can still misquote a path or a line range."""
+        data = json.loads(payload) if payload.startswith("{") else {}
+        hits = data.get("results", [data] if "chunk_id" in data else [])
+        for hit in hits:
+            citation = hit.get("citation") or {}
+            self.console.print(Text.assemble(("  source ", "dim"), lit(f"[{hit.get('ref')}]", "dim"), (": ", "dim"), lit(str(hit.get("path")), "dim"), (" · ", "dim"), lit(str(citation.get("label")), "dim")))
+        left_out = (data.get("for_budget") or {}).get("results_left_out")
+        if left_out:
+            self.console.print(Text(f"  ({left_out} more left out to fit agent.max_tool_result_chars)", style="dim"))
 
     def _refuse_execute(self, args: Mapping[str, Any]) -> str:
         batch_id = args.get("batch_id")

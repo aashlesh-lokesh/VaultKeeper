@@ -12,6 +12,8 @@ Startup, in order:
   4. File Ops server: `python -m vaultkeeper.fileops.server --config <the absolute path from 2>` over
      stdio, with only the MCP SDK's allowlisted environment (no provider credentials). The CLI then
      checks that the server serves the same first root it resolved.
+  5. RAG server, only if index_folders is configured: `python -m vaultkeeper.rag.server --config <same path>`,
+     with the allowlist plus OLLAMA_BASE_URL and OLLAMA_EMBEDDING_MODEL from the mapping (D25).
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ from __future__ import annotations
 import os
 import signal
 from collections.abc import Callable, Mapping
+from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -30,10 +33,10 @@ from rich.console import Console
 from rich.text import Text
 
 from vaultkeeper.agent.llm import LLMClient
-from vaultkeeper.agent.loop import Agent
+from vaultkeeper.agent.loop import RAG_FOR_MODEL, RAG_FOR_USER, Agent
 from vaultkeeper.agent.preview import lit, message_text
 from vaultkeeper.agent.prompts import system_prompt
-from vaultkeeper.agent.session import FileOps, server_parameters
+from vaultkeeper.agent.session import FileOps, rag_server_parameters, server_parameters
 from vaultkeeper.common.config import PROJECT_ROOT, Config, ConfigError, load_config
 from vaultkeeper.common.errors import VaultError
 
@@ -82,25 +85,39 @@ async def run_chat(
     read_line: Callable[[str], str],
     *,
     params: Any = None,
+    rag_params: Any = None,
+    environ: Mapping[str, str] | None = None,
 ) -> None:
-    """Connect to File Ops over stdio and run the REPL until the user leaves."""
-    connected = False
+    """Connect to File Ops (and, if index_folders is configured, to RAG) over stdio and run the REPL
+    until the user leaves. `environ` is where the two Ollama settings for RAG come from."""
+    connecting = "File Ops"
     try:
-        async with Client(params or server_parameters(config)) as client:
-            connected = True
+        async with AsyncExitStack() as stack:
+            client = await stack.enter_async_context(Client(params or server_parameters(config)))
             fileops = FileOps(client)
             tools = await fileops.list_tools()
             check_same_root(config, (await fileops.call("list_directory", {"path": ""})).data)
-            agent = Agent(llm, fileops, tools, config, console, read_line, system_prompt=system_prompt(config.allowed_roots))
+            rag, rag_tools = None, []
+            if config.index_folders:
+                connecting = "RAG"
+                rag_client = await stack.enter_async_context(Client(rag_params or rag_server_parameters(config, environ or {})))
+                rag = FileOps(rag_client)
+                rag_tools = await rag.list_tools()
+                missing = (RAG_FOR_MODEL | RAG_FOR_USER) - {t.name for t in rag_tools}
+                if missing:
+                    raise StartupError(f"the RAG server does not offer {', '.join(sorted(missing))}")
+            connecting = ""
+            prompt = system_prompt(config.allowed_roots, documents=rag is not None)
+            agent = Agent(llm, fileops, tools, config, console, read_line, system_prompt=prompt, rag=rag, rag_tools=rag_tools)
             await agent.repl()
     except BaseException as exc:
         # The SDK's task groups may wrap what was raised inside; surface the original.
         inner = _unwrap(exc)
         if isinstance(inner, (StartupError, KeyboardInterrupt)):
             raise inner from None
-        if not connected and isinstance(inner, Exception):
+        if connecting and isinstance(inner, Exception):
             # The server's own message (e.g. ROOT_UNAVAILABLE and a hint) went to stderr.
-            raise StartupError(f"could not start the File Ops server ({type(inner).__name__}); see its message above") from None
+            raise StartupError(f"could not start the {connecting} server ({type(inner).__name__}); see its message above") from None
         raise
 
 
@@ -133,7 +150,7 @@ def chat(
         # Ctrl+C must raise KeyboardInterrupt where it happens, so at a prompt it means "no" (Agent.ask).
         signal.signal(signal.SIGINT, signal.default_int_handler)
         async with llm:
-            await run_chat(cfg, llm, console, lambda prompt: console.input(Text(prompt)))
+            await run_chat(cfg, llm, console, lambda prompt: console.input(Text(prompt)), environ=env)
 
     try:
         anyio.run(main)

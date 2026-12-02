@@ -287,3 +287,42 @@ def history_view(result: Mapping[str, Any], console: Console) -> Any:
     )
     # Stacked form: "#<batch id> <state>", then created / ops / summary on their own lines.
     return fitted(console, Grid(Text("Recent batches (newest first)"), ("Batch", "State", "Created", "Ops", "Summary"), rows))
+
+
+# -- the document index (D25) -------------------------------------------------------------------------------
+
+
+def index_report_view(report: Mapping[str, Any]) -> Text:
+    """The result of the user's `index` command."""
+    counts = [
+        f"{report.get(key, 0)} {label}"
+        for key, label in (("indexed", "indexed"), ("refreshed", "refreshed"), ("unchanged", "unchanged"),
+                           ("without_text", "without text"), ("removed", "removed"))
+    ]
+    text = Text.assemble((f"Index: {report.get('discovered', 0)} files found; ", "bold"), ", ".join(counts), ".")
+    if report.get("aborted"):
+        text.append_text(Text.assemble("\n", ("Stopped early: ", "yellow"), lit(str(report["aborted"]))))
+    if not report.get("complete", True):
+        text.append_text(Text("\nSome folders could not be fully read, so nothing was removed from the index.", style="yellow"))
+    failures = report.get("failures") or []
+    if failures:
+        text.append_text(Text(f"\n{report.get('failure_count', len(failures))} not updated (they are retried next time):", style="yellow"))
+        for failure in failures:
+            text.append_text(Text.assemble("\n  ", lit(str(failure.get("rel"))), "  ", lit(str(failure.get("code")), "dim")))
+    return text
+
+
+def index_status_view(status: Mapping[str, Any]) -> Text:
+    index = status.get("index") or {}
+    embedding = status.get("embedding") or {}
+    lines = [Text.assemble(("Index: ", "bold"), lit(str(index.get("state"))))]
+    if index.get("state") == "ready":
+        lines.append(Text(f"  {index.get('sources', 0)} files, {index.get('chunks', 0)} passages; last update {index.get('last_indexed_at')}"))
+    for problem in (index.get("error"), status.get("scope_error"), embedding.get("error")):
+        if problem:
+            lines.append(Text.assemble("  ", message_text(str(problem))))
+    if embedding.get("compatible") is False:
+        lines.append(Text("  The index was built with other embedding settings: delete it and run `index`.", style="yellow"))
+    for folder in status.get("index_folders") or []:
+        lines.append(Text.assemble("  folder: ", lit(str(folder))))
+    return Text("\n").join(lines)

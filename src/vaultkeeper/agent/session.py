@@ -1,5 +1,6 @@
 """The CLI's connection to the File Ops MCP server (D19).
 
+- rag_server_parameters(config, environ): the same for the RAG server, plus the two Ollama settings.
 - server_parameters(config): the stdio launch of THIS venv's server module with the CLI's own
   resolved config file (`--config <absolute path>`), so both processes load the same file. Its
   environment is only the MCP SDK's safe allowlist (PATH, SYSTEMROOT, TEMP, ...): provider
@@ -22,6 +23,9 @@ from mcp import Client, MCPError, StdioServerParameters
 from vaultkeeper.common.config import Config
 
 SERVER_MODULE = "vaultkeeper.fileops.server"
+RAG_SERVER_MODULE = "vaultkeeper.rag.server"
+# All the RAG server needs from the CLI's environment (D23). Nothing else is handed over.
+RAG_ENVIRONMENT = ("OLLAMA_BASE_URL", "OLLAMA_EMBEDDING_MODEL")
 
 
 def server_parameters(config: Config) -> StdioServerParameters:
@@ -31,6 +35,16 @@ def server_parameters(config: Config) -> StdioServerParameters:
         # Merged by the SDK over get_default_environment(), its allowlist. Nothing is added: no keys,
         # and no VAULTKEEPER_CONFIG either (the explicit --config is what selects the file).
         env={},
+    )
+
+
+def rag_server_parameters(config: Config, environ: Mapping[str, str]) -> StdioServerParameters:
+    """The RAG server, with the same config file as File Ops, the SDK's allowlist, and only the Ollama
+    settings above: no provider key and no other OLLAMA_* value (the chat backup's key, for one)."""
+    return StdioServerParameters(
+        command=sys.executable,
+        args=["-m", RAG_SERVER_MODULE, "--config", str(config.config_path)],
+        env={name: environ[name] for name in RAG_ENVIRONMENT if environ.get(name)},
     )
 
 
@@ -45,7 +59,7 @@ def _compact(data: Any) -> str:
     return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
 
-class FileOps:
+class FileOps:  # also used for the RAG server: the wrapper does not care which server it is
     """Thin wrapper over an initialized mcp.Client (stdio or in-process)."""
 
     def __init__(self, client: Client):

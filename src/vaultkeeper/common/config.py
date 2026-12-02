@@ -36,6 +36,7 @@ ENV_VAR = "VAULTKEEPER_CONFIG"
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_CONFIG_RELATIVE = Path("config") / "config.yaml"
 DEFAULT_INDEX_NAME = "vaultkeeper_index.db"
+MAX_SEARCH_SCANNED = 4_000
 
 _TOP_LEVEL_KEYS = {
     "allowed_roots",
@@ -104,6 +105,12 @@ class RagSettings:
     embed_batch_size: int = 8  # chunks per request
     embed_max_request_bytes: int = 200_000
     embed_timeout_seconds: float = 300.0  # per request, in total; the first one loads the model
+    search_max_query_chars: int = 1_000
+    search_default_k: int = 5
+    search_max_k: int = 20
+    search_candidates: int = 50  # eligible chunks ranked per branch (keyword, vector)
+    search_max_scanned: int = 400  # chunks looked at per branch to find them
+    search_snippet_chars: int = 400
 
 
 @dataclass(frozen=True)
@@ -604,4 +611,16 @@ def _check_relationships(limits: Limits, llm: LLMSettings, rag: RagSettings, err
         errors.append(
             f"rag.max_files ({_printable(rag.max_files)}) must be <= "
             f"rag.max_scanned_entries ({_printable(rag.max_scanned_entries)})"
+        )
+    ordered = ("search_default_k", "search_max_k", "search_candidates", "search_max_scanned")
+    for smaller, larger in zip(ordered, ordered[1:]):
+        if getattr(rag, smaller) > getattr(rag, larger):
+            errors.append(
+                f"rag.{smaller} ({_printable(getattr(rag, smaller))}) must be <= "
+                f"rag.{larger} ({_printable(getattr(rag, larger))})"
+            )
+    if rag.search_max_scanned > MAX_SEARCH_SCANNED:
+        errors.append(
+            f"rag.search_max_scanned ({_printable(rag.search_max_scanned)}) must be at most {MAX_SEARCH_SCANNED} "
+            "(sqlite-vec returns at most 4096 neighbors)"
         )

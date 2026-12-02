@@ -52,3 +52,9 @@ rag:
   embed_batch_size: 8          # chunks per request to Ollama
   embed_max_request_bytes: 200000
   embed_timeout_seconds: 300   # per request, in total; the first one loads the model
+  search_max_query_chars: 1000
+  search_default_k: 5
+  search_max_k: 20
+  search_candidates: 50        # eligible chunks ranked per branch (keyword, vector)
+  search_max_scanned: 400      # chunks looked at per branch to find them; at most 4000
+  search_snippet_chars: 400

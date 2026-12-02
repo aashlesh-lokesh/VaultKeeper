@@ -771,3 +771,26 @@ def test_a_symlink_loop_is_a_config_error(project: Path, setting: str):
     make_file_symlink(project / "data" / "loop.db", project / "data" / "loop.db")
     base = "allowed_roots:\n  - ../sandbox\n" + ("db_path: ../data/vk.db\n" if setting == "index_db_path" else "")
     assert setting in error_of(write_config(project, base + f"{setting}: ../data/loop.db\n"))
+
+
+# --- search limits -----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "settings, expected",
+    [
+        ("search_default_k: 21", "rag.search_default_k (21) must be <= rag.search_max_k (20)"),
+        ("search_max_k: 51", "rag.search_max_k (51) must be <= rag.search_candidates (50)"),
+        ("search_candidates: 401", "rag.search_candidates (401) must be <= rag.search_max_scanned (400)"),
+        ("search_max_scanned: 4001", "rag.search_max_scanned (4001) must be at most 4000"),
+        ("search_max_query_chars: 0", "rag.search_max_query_chars: must be at least 1"),
+        ("search_snippet_chars: true", "rag.search_snippet_chars: must be a whole number"),
+    ],
+)
+def test_invalid_search_limits(project: Path, settings: str, expected: str):
+    assert expected in error_of(write_config(project, MINIMAL + f"rag:\n  {settings}\n"))
+
+
+def test_largest_search_limits(project: Path):
+    text = "rag: {search_default_k: 4000, search_max_k: 4000, search_candidates: 4000, search_max_scanned: 4000}\n"
+    assert load_config(write_config(project, MINIMAL + text)).rag.search_max_scanned == 4000

@@ -46,8 +46,9 @@ EMBED_REMOTE_MODEL = "EMBED_REMOTE_MODEL"  # would send document text off this m
 
 DEFAULT_BASE_URL = "http://localhost:11434"
 DEFAULT_MODEL = "nomic-embed-text"
-# nomic-embed-text is trained with task prefixes; queries will use "search_query: " (retrieval step).
+# nomic-embed-text is trained with task prefixes: one for what is stored, one for what is asked.
 DOCUMENT_PREFIX = "search_document: "
+QUERY_PREFIX = "search_query: "
 MAX_TIMEOUT_SECONDS = 3600.0  # timers cannot represent arbitrarily large values
 MAX_SHOW_BYTES = 5_000_000  # /api/show includes the license text (about 25 KB for nomic-embed-text)
 # name, or namespace/name, with an optional tag. No URLs and no registry hosts.
@@ -120,26 +121,32 @@ class OllamaEmbedder:
         if batch:
             yield batch
 
-    def _body(self, texts: Sequence[str]) -> bytes:
-        prefix = self.spec.document_prefix
-        return _encode({"model": self.spec.model, "input": [prefix + t for t in texts], "truncate": False})
+    def _body(self, inputs: Sequence[str]) -> bytes:
+        return _encode({"model": self.spec.model, "input": list(inputs), "truncate": False})
 
     # -- one request ---------------------------------------------------------------------------------
 
     def embed(self, texts: Sequence[str]) -> list[bytes]:
-        """One validated vector per text, as little-endian float32 (what sqlite-vec stores)."""
+        """One validated vector per document text, as little-endian float32 (what sqlite-vec stores)."""
+        return self._embed([self.spec.document_prefix + t for t in texts])
+
+    def embed_query(self, text: str) -> bytes:
+        """The vector of a search query, checked and scaled exactly like the stored ones."""
+        return self._embed([QUERY_PREFIX + text])[0]
+
+    def _embed(self, texts: Sequence[str]) -> list[bytes]:
         if not texts:
             return []
         if len(texts) > self._batch_size:
             raise VaultError(INVALID_ARGUMENT, f"at most {self._batch_size} texts per request")
         body = self._body(texts)
         if len(body) > self._max_request:
-            raise VaultError(EMBED_REJECTED, "a chunk is larger than rag.embed_max_request_bytes")
+            raise VaultError(EMBED_REJECTED, "the text is larger than rag.embed_max_request_bytes")
         self.check_model()
         # A JSON float is at most about 25 characters; the rest of the response is small.
         status, data = self._post("/embed", body, 1_000_000 + len(texts) * self.spec.dimensions * 32)
         if status in (400, 413, 422):
-            raise VaultError(EMBED_REJECTED, f"Ollama refused the text (HTTP {status}); a chunk may be longer than the model's context")
+            raise VaultError(EMBED_REJECTED, f"Ollama refused the text (HTTP {status}); it may be longer than the model's context")
         self._require_ok(status, EMBED_SERVER_ERROR)
         return self._vectors(data, len(texts))
 

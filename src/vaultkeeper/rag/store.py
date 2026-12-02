@@ -15,10 +15,11 @@ import os
 import sqlite3
 import stat
 from collections.abc import Callable, Collection, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 import sqlite_vec
 
@@ -35,6 +36,7 @@ INDEX_INVALID_PATH = "INDEX_INVALID_PATH"
 INDEX_UNSUPPORTED = "INDEX_UNSUPPORTED"  # this Python/SQLite cannot run the index
 INDEX_FOREIGN_DB = "INDEX_FOREIGN_DB"  # some other database: never to be deleted or touched
 INDEX_INCOMPATIBLE = "INDEX_INCOMPATIBLE"  # ours, but it must be rebuilt
+INDEX_NOT_FOUND = "INDEX_NOT_FOUND"  # nothing has been indexed yet
 INDEX_ERROR = "INDEX_ERROR"
 
 SCHEMA_VERSION = 1
@@ -173,6 +175,14 @@ def _inspect(path: Path, how: Callable[[Path], os.stat_result]) -> os.stat_resul
         raise VaultError(INDEX_INVALID_PATH, f"'{path}' cannot be inspected: {exc.strerror or exc}") from exc
 
 
+@contextmanager
+def _sqlite_errors(path: Path) -> Iterator[None]:
+    try:
+        yield
+    except sqlite3.Error as exc:
+        raise VaultError(INDEX_ERROR, f"the index '{path}' could not be used: {exc}") from exc
+
+
 def _ident(source: SourceFile) -> str:
     return f"{source.ident[0]}:{source.ident[1]}"
 
@@ -181,9 +191,16 @@ def _metadata(source: SourceFile) -> tuple[int, int, int, str]:
     return (source.size, source.mtime_ns, source.ctime_ns, _ident(source))
 
 
+SOURCE_COLUMNS = (
+    "s.source_id, s.path, s.size, s.mtime_ns, s.ctime_ns, s.ident,"
+    " s.pipeline, s.content_hash, s.status, s.chunk_count, s.root, s.rel"
+)
+
+
 @dataclass(frozen=True)
 class SourceRow:
     source_id: int
+    path: str
     metadata: tuple[int, int, int, str]  # size, mtime_ns, ctime_ns, ident
     pipeline: str
     content_hash: str | None
@@ -192,12 +209,61 @@ class SourceRow:
     root: str
     rel: str
 
+    @classmethod
+    def of(cls, row: Sequence[Any]) -> SourceRow:
+        """From a row of SOURCE_COLUMNS."""
+        return cls(row[0], row[1], tuple(row[2:6]), *row[6:])
+
     def matches(self, source: SourceFile) -> bool:
         return self.metadata == _metadata(source)
 
     def located_as(self, source: SourceFile) -> bool:
         """Same index folder and relative path. A scope change can alter these for an unchanged file."""
         return (self.root, self.rel) == (source.root.as_posix(), source.rel)
+
+
+def _identity_of(spec: EmbeddingSpec) -> dict[str, str]:
+    return {
+        "embedding_model": spec.model,
+        "embedding_dimensions": str(spec.dimensions),
+        "document_prefix": spec.document_prefix,
+    }
+
+
+def _incompatible(path: Path, reason: str) -> VaultError:
+    return VaultError(
+        INDEX_INCOMPATIBLE,
+        f"the index has {reason}. It holds nothing that can't be rebuilt: delete '{path}' "
+        "(and the files next to it with '-wal' and '-shm' added to its name), then index again",
+    )
+
+
+def _check_index(conn: sqlite3.Connection, path: Path, spec: EmbeddingSpec | None) -> EmbeddingSpec:
+    """The file is exactly a VaultKeeper index and, if `spec` is given, fits it; otherwise VaultError.
+    Returns what the index was built with. Runs inside the caller's transaction."""
+    if conn.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID:
+        raise VaultError(INDEX_FOREIGN_DB, f"'{path}' is a different database, not a VaultKeeper index; choose another index_db_path")
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version != SCHEMA_VERSION:
+        raise _incompatible(path, f"schema version {version}, this VaultKeeper uses {SCHEMA_VERSION}")
+    objects = frozenset(conn.execute(_OBJECTS).fetchall())
+    stored = {}
+    if any(name == "meta" for _, name, _ in objects):
+        stored = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+    if spec is not None:  # before the schema: the dimension is part of it, and these messages are clearer
+        wanted = _identity_of(spec)
+        for key, label in (
+            ("embedding_model", "embedding model"),
+            ("embedding_dimensions", "vector dimensions"),
+            ("document_prefix", "document prefix"),
+        ):
+            if stored.get(key) != wanted[key]:
+                raise _incompatible(path, f"{label} {stored.get(key)!r}, the current configuration uses {wanted[key]!r}")
+    size = stored.get("embedding_dimensions", "")
+    valid = size.isascii() and size.isdigit() and 1 <= len(size) <= 5 and {"embedding_model", "document_prefix"} <= stored.keys()
+    if not valid or objects != _expected_objects(int(size)):
+        raise _incompatible(path, "a different or damaged schema")
+    return EmbeddingSpec(stored["embedding_model"], int(size), stored["document_prefix"])
 
 
 class IndexStore:
@@ -238,44 +304,15 @@ class IndexStore:
         application_id = execute("PRAGMA application_id").fetchone()[0]
         version = execute("PRAGMA user_version").fetchone()[0]
         objects = frozenset(execute(_OBJECTS).fetchall())
-        identity = {
-            "embedding_model": spec.model,
-            "embedding_dimensions": str(spec.dimensions),
-            "document_prefix": spec.document_prefix,
-        }
         if not objects and version == 0 and application_id == 0:
             for statement in _schema(spec.dimensions):
                 execute(statement)
-            for item in identity.items():
+            for item in _identity_of(spec).items():
                 execute("INSERT INTO meta(key, value) VALUES (?, ?)", item)
             execute(f"PRAGMA application_id = {APPLICATION_ID}")
             execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             return
-        if application_id != APPLICATION_ID:
-            raise VaultError(
-                INDEX_FOREIGN_DB, f"'{self.path}' is a different database, not a VaultKeeper index; choose another index_db_path"
-            )
-        if version != SCHEMA_VERSION:
-            raise self._incompatible(f"schema version {version}, this VaultKeeper uses {SCHEMA_VERSION}")
-        # Checked first: the dimension is part of the schema, and its own message is clearer.
-        if any(name == "meta" for _, name, _ in objects):
-            stored = dict(execute("SELECT key, value FROM meta").fetchall())
-            for key, label in (
-                ("embedding_model", "embedding model"),
-                ("embedding_dimensions", "vector dimensions"),
-                ("document_prefix", "document prefix"),
-            ):
-                if stored.get(key) != identity[key]:
-                    raise self._incompatible(f"{label} {stored.get(key)!r}, the current configuration uses {identity[key]!r}")
-        if objects != _expected_objects(spec.dimensions):
-            raise self._incompatible("a different or damaged schema")
-
-    def _incompatible(self, reason: str) -> VaultError:
-        return VaultError(
-            INDEX_INCOMPATIBLE,
-            f"the index has {reason}. It holds nothing that can't be rebuilt: delete '{self.path}' "
-            "(and the files next to it with '-wal' and '-shm' added to its name), then index again",
-        )
+        _check_index(self._conn, self.path, spec)
 
     def close(self) -> None:
         self._conn.close()
@@ -300,23 +337,15 @@ class IndexStore:
                 self._conn.execute("ROLLBACK")
             raise
 
-    @contextmanager
-    def _errors(self) -> Iterator[None]:
-        try:
-            yield
-        except sqlite3.Error as exc:
-            raise VaultError(INDEX_ERROR, f"the index '{self.path}' could not be used: {exc}") from exc
+    def _errors(self) -> AbstractContextManager[None]:
+        return _sqlite_errors(self.path)
 
     # -- reading -------------------------------------------------------------------------------------
 
     def source(self, path: Path) -> SourceRow | None:
         with self._errors():
-            row = self._conn.execute(
-                "SELECT source_id, size, mtime_ns, ctime_ns, ident, pipeline, content_hash, status, chunk_count, root, rel"
-                " FROM sources WHERE path = ?",
-                (path.as_posix(),),
-            ).fetchone()
-        return None if row is None else SourceRow(row[0], tuple(row[1:5]), *row[5:])
+            row = self._conn.execute(f"SELECT {SOURCE_COLUMNS} FROM sources s WHERE path = ?", (path.as_posix(),)).fetchone()
+        return None if row is None else SourceRow.of(row)
 
     def counts(self) -> dict[str, int]:
         with self._errors():
@@ -403,3 +432,107 @@ class IndexStore:
                 self._delete_chunks(source_id)
                 self._conn.execute("DELETE FROM sources WHERE source_id = ?", (source_id,))
         return len(missing)
+
+
+@dataclass(frozen=True)
+class StoredChunk:
+    chunk_id: int
+    ordinal: int
+    text: str
+    cite_kind: str
+    cite_start: int
+    cite_end: int
+    source: SourceRow
+
+
+_CHUNK_COLUMNS = f"c.chunk_id, c.ordinal, c.text, c.cite_kind, c.cite_start, c.cite_end, {SOURCE_COLUMNS}"
+
+
+def _stored_chunk(row: Sequence[Any]) -> StoredChunk:
+    return StoredChunk(*row[:6], SourceRow.of(row[6:]))
+
+
+class IndexReader:
+    """A read-only connection (SQLite mode=ro plus query_only) to an index that already exists. Nothing
+    here can create or change the database. (SQLite itself keeps -wal and -shm files next to it.)
+
+    One reader is one snapshot: everything it returns comes from the same committed state, so a
+    source's row and its chunks always belong together even while an indexing run commits."""
+
+    def __init__(self, connection: sqlite3.Connection, path: Path, spec: EmbeddingSpec):
+        self._conn = connection
+        self.path = path
+        self.spec = spec
+
+    @classmethod
+    def open(cls, path: Path, spec: EmbeddingSpec | None = None) -> IndexReader:
+        """`spec`: also require the index to fit this embedding configuration."""
+        missing = VaultError(INDEX_NOT_FOUND, "there is no index yet; run index_folders first")
+        st = _inspect(path, os.lstat)
+        if st is None or st.st_size == 0:
+            raise missing
+        try:
+            conn = sqlite3.connect(
+                f"{path.as_uri()}?mode=ro", uri=True, isolation_level=None, timeout=BUSY_TIMEOUT_SECONDS, check_same_thread=False
+            )
+        except sqlite3.Error as exc:
+            raise VaultError(INDEX_ERROR, f"cannot open the index '{path}': {exc}") from exc
+        try:
+            _load_extension(conn)
+            with _sqlite_errors(path):
+                conn.execute("PRAGMA query_only = ON")
+                conn.execute("BEGIN DEFERRED")
+                return cls(conn, path, _check_index(conn, path, spec))
+        except BaseException:
+            conn.close()
+            raise
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def __enter__(self) -> IndexReader:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def _all(self, sql: str, parameters: Sequence[Any] = ()) -> list[Any]:
+        with _sqlite_errors(self.path):
+            return self._conn.execute(sql, parameters).fetchall()
+
+    def chunk(self, chunk_id: int) -> StoredChunk | None:
+        rows = self._all(f"SELECT {_CHUNK_COLUMNS} FROM chunks c JOIN sources s USING (source_id) WHERE c.chunk_id = ?", (chunk_id,))
+        return _stored_chunk(rows[0]) if rows else None
+
+    def keyword_candidates(self, match: str, limit: int) -> list[StoredChunk]:
+        """Best BM25 first. Ties: path, then position in the file."""
+        rows = self._all(
+            f"SELECT {_CHUNK_COLUMNS} FROM chunks_fts JOIN chunks c ON c.chunk_id = chunks_fts.rowid"
+            " JOIN sources s USING (source_id) WHERE chunks_fts MATCH ?"
+            " ORDER BY bm25(chunks_fts), s.path, c.ordinal LIMIT ?",
+            (match, limit),
+        )
+        return [_stored_chunk(r) for r in rows]
+
+    def vector_candidates(self, vector: bytes, limit: int) -> list[StoredChunk]:
+        """Nearest (cosine) first. Ties: path, then position in the file, also at the cut-off."""
+        rest = (
+            f" SELECT near.distance, {_CHUNK_COLUMNS} FROM near JOIN chunks c USING (chunk_id) JOIN sources s USING (source_id)"
+            " ORDER BY near.distance, s.path, c.ordinal LIMIT ?"
+        )
+        knn = "WITH near AS (SELECT rowid AS chunk_id, distance FROM chunks_vec WHERE embedding MATCH ? AND k = ?)"
+        rows = self._all(knn + rest, (vector, limit, limit))
+        if len(rows) == limit and len({row[0] for row in rows[-2:]}) == 1:
+            # The last place is a tie, and k-NN keeps an arbitrary subset of those. Only then pay for an
+            # exact ordered scan (about ten times slower).
+            scan = "WITH near AS (SELECT rowid AS chunk_id, vec_distance_cosine(embedding, ?) AS distance FROM chunks_vec)"
+            rows = self._all(scan + rest, (vector, limit))
+        return [_stored_chunk(r[1:]) for r in rows]
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "sources": self._all("SELECT count(*) FROM sources")[0][0],
+            "chunks": self._all("SELECT count(*) FROM chunks")[0][0],
+            "outcomes": dict(self._all("SELECT status, count(*) FROM sources GROUP BY status ORDER BY status")),
+            "last_indexed_at": self._all("SELECT max(indexed_at) FROM sources")[0][0],
+        }

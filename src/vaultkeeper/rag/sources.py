@@ -29,6 +29,7 @@ from vaultkeeper.common.paths import (
     ROOT_UNAVAILABLE,
     PathError,
     PathGuard,
+    SafePath,
     is_link_stat,
     is_ordinary_stat,
 )
@@ -192,10 +193,11 @@ def discover(scope: IndexScope) -> Discovery:
     return Discovery(tuple(files), scanned, stopped_by, stopped_by is None and missed == 0, skipped)
 
 
-def read_source(scope: IndexScope, source: SourceFile) -> bytes:
-    """The bytes of a discovered file, or VaultError. Nothing is opened unless every check passes."""
-    text = str(source.path)
-    safe = scope.guard.resolve_read(text)  # containment in the index scope, after resolving links
+def _locate(scope: IndexScope, path: Path) -> tuple[SafePath, os.stat_result]:
+    """Every check on a known path that needs no open: it must be in the index scope after resolving
+    links, not trash, not excluded, and still be its own canonical path."""
+    text = str(path)
+    safe = scope.guard.resolve_read(text)
     if scope.in_trash(safe.rel):
         raise VaultError(PROTECTED_PATH, f"'{safe.rel}' is inside a VaultKeeper trash folder", text)
     if scope.is_excluded(safe.rel):
@@ -203,9 +205,25 @@ def read_source(scope: IndexScope, source: SourceFile) -> bytes:
     if os.path.normcase(str(safe.path)) != os.path.normcase(text):
         raise _changed(safe.rel, text)  # reached through a link now
     try:
-        st = os.lstat(safe.path)
+        return safe, os.lstat(safe.path)
     except OSError as exc:
         raise _inaccessible(safe.rel, text, exc) from exc
+
+
+def current_source(scope: IndexScope, path: Path) -> SourceFile:
+    """What discovery would say about `path` right now, or VaultError if it would not return it."""
+    safe, st = _locate(scope, path)
+    if is_link_stat(st) or not is_ordinary_stat(st) or not stat.S_ISREG(st.st_mode):
+        raise _changed(safe.rel, str(path))
+    if not safe.path.name.lower().endswith(SUPPORTED_SUFFIXES):
+        raise VaultError(SOURCE_EXCLUDED, f"'{safe.rel}' is not an indexable file type", str(path))
+    return _source_file(safe.path, safe.root, safe.rel, st)
+
+
+def read_source(scope: IndexScope, source: SourceFile) -> bytes:
+    """The bytes of a discovered file, or VaultError. Nothing is opened unless every check passes."""
+    text = str(source.path)
+    safe, st = _locate(scope, source.path)
     _require_same_version(st, source, safe.rel)
     limit = scope.settings.max_file_bytes
     if st.st_size > limit:

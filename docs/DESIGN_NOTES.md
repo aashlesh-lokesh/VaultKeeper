@@ -2083,3 +2083,108 @@ built yet: retrieval, MCP tools, CLI. `run_index(config, embedder)` is the only 
 - FTS5's tokenizer does not segment Chinese or Japanese, so keyword search there matches whole runs.
 - `localhost` costs about 2 s per new connection on this machine (it tries IPv6 first);
   `http://127.0.0.1:11434` avoids it. One client reuses its connection for a whole run.
+
+### D24. Hybrid retrieval and the RAG MCP server (Step 3)
+Built: `rag/retrieval.py` (search, lookup, status), `rag/server.py` (`vaultkeeper-rag`), `IndexReader` in
+`rag/store.py`, `current_source` in `rag/sources.py`, `embed_query` in `rag/embed.py`. No new dependency. The
+CLI does not use any of it yet. `StrictArgumentsMiddleware`, the coded-error wrapper and the read-only
+annotation moved from `fileops/server.py` to `common/mcptools.py`, unchanged, so both servers share them.
+
+**Ranking.** Per search:
+1. Validate the query. Open the index and check the scope, so a hopeless search never reaches Ollama.
+2. Embed `search_query: <text>`, after a **fresh** local-model check for every search (D23). Same vector checks
+   and scaling to length 1 as documents.
+3. Keyword branch: FTS5, BM25. Vector branch: sqlite-vec, cosine distance. Best first.
+4. Drop chunks whose source is not eligible **now**, then number the rest 1, 2, 3, ... in each branch.
+5. **Reciprocal rank fusion:** score = sum over branches of `1 / (60 + rank)`. *Why RRF:* BM25 scores and
+   cosine distances have no common scale, and ranks need no tuning. `score` only orders one result list.
+- **Ties** are ordered by path, then position in the file: in each branch, at each cut-off, and after fusion. Row
+  ids never decide, because re-indexing changes them. **sqlite-vec's k-NN keeps an arbitrary subset of chunks
+  tied at the cut-off** (found by a test), so when the last two distances are equal, and only then, an exact
+  ordered scan replaces it (measured at 50,000 chunks: 606 ms against 57 ms).
+- **Literal keywords.** The query is split at whitespace and every term becomes a quoted FTS5 string, so `AND`,
+  `NEAR`, `*`, `:`, `-`, quotes and parentheses are text. Terms are ORed: BM25 already prefers chunks with more and
+  rarer terms, and a question rarely matches word for word. `co-op` matches the two words side by side. FTS5's
+  tokenizer ignores punctuation, case and accents, so `C++` is the term `c`.
+- **Query rules:** a string of at most `search_max_query_chars`, valid Unicode, with at least one letter or digit.
+  Otherwise `INVALID_ARGUMENT`, and Ollama is not asked. Control characters act as spaces.
+
+**Limits, and when results are incomplete.** `k` (default 5) is capped at `search_max_k` and the applied value is
+returned. Snippets are the first `search_snippet_chars` characters of the chunk; `get_chunk` has all of it.
+
+| `incomplete_reasons` | Meaning |
+|---|---|
+| `keyword_candidates`, `vector_candidates` | the branch ranked its best `search_candidates` (50) eligible chunks and more exist. **Normal for any larger index**; a chunk below 50th place in a branch gets no score from it |
+| `keyword_scan_limit`, `vector_scan_limit` | `search_max_scanned` (400) chunks were looked at before 50 eligible ones were found: usable passages may be **missed**. Indexing again helps, because stale rows use up this budget |
+| `query_terms` | more than 32 distinct terms; the rest were not used as keywords (the embedding saw them) |
+
+`complete` is true only if none applies. `search_max_scanned` is at most 4,000, since sqlite-vec returns at most
+4,096 neighbors.
+
+**Eligibility: no cached text without its source.** The index can be older than the files, exclusions or folders,
+so search hits **and** direct lookups check the source against the disk and the **current** scope:
+- it resolves inside the index folders, is not in a trash folder, is not excluded, and its path is still its own
+  canonical path (no link anywhere). This is `read_source`'s own check, now shared as `_locate`
+- it is an ordinary file of an indexable type, and its size, mtime, ctime (POSIX) and file identity equal what was
+  stored when it was indexed
+- **When:** after the query is embedded, inside one database snapshot. A file edited while Ollama was thinking is
+  not returned (tested). **Before fusion**, so a hidden file can't hold a rank and push out a visible one.
+- Search counts what it left out: `filtered: {changed | missing | out_of_scope | inaccessible: n}`. Lookup says
+  `CHUNK_UNAVAILABLE` with that word. Neither names the file: an excluded file should not be talked about.
+- The returned path and `rel` are the **current** ones. This closes D23's requirement about newly excluded files.
+- A missing or replaced index folder makes every search and lookup fail (`ROOT_UNAVAILABLE`), as in D22.
+
+**Ollama failures are errors**, with D23's codes, not keyword-only results: a silently weaker search would look like
+"nothing relevant exists". *Alternative:* degrade and flag it. Rejected for now, as callers would have to notice.
+
+**Read-only access.** `IndexReader` opens the file with SQLite's `mode=ro` plus `query_only`, checks that it is
+exactly our schema, and keeps one read transaction, so a source row and its chunks always belong together even while
+an indexing run commits. It creates no database: no file is `INDEX_NOT_FOUND`. All of D23's path checks run
+first. SQLite does create `-wal` and `-shm` files next to an existing index when it is read; the database file itself
+stays byte-identical (tested).
+
+**Server.** `uv run vaultkeeper-rag [--config PATH]`, stdio. Ollama settings come from the process environment;
+`.env` is not read (D12). Starting touches neither disk nor network.
+
+| Tool | Notes |
+|---|---|
+| `index_folders()` | the only one that writes, and only the index. Returns the run's report; at most 20 failures listed, all counted. A second run is `INDEX_BUSY` |
+| `index_status()` | never fails: problems (scope, unusable index, bad embedding settings) are fields. No Ollama, opens no document |
+| `search_documents(query, k)` | results with `chunk_id`, absolute `path`, `rel`, `citation {kind, start, end, label}`, `snippet`, `score`, and each branch's rank |
+| `get_chunk(chunk_id)` | full text and citation, without Ollama. Unknown ids: `CHUNK_NOT_FOUND` |
+
+- **Every tool body runs in a worker thread**, so status, search and lookup answer during an indexing run (tested).
+  Queries share one client, so its connection is reused; indexing runs use their own.
+- **Leaving during a run.** A cancelled call returns at once and the run continues in its thread. When the client
+  leaves, the process exits by itself. It did not at first: Python waits for anyio's non-daemon worker threads, so the
+  server lingered until the run ended, and only a raw-process test showed it, because the MCP client library kills
+  servers that linger. `main()` now ends with `os._exit` after the server loop. That is safe because a run can be
+  killed at any point (D23).
+
+- **Every result and coded error message is made safe to send** (`storable`). A POSIX file name may be any
+  bytes, and Python turns the ones that are not UTF-8 into lone surrogates, which UTF-8 cannot encode. An
+  earlier draft therefore failed the whole `index_folders` reply with a generic error the moment one such file
+  was reported as `PATH_NOT_STORABLE`, losing the successful results (review finding). Now each lone surrogate is
+  written out as a visible escape (`\udcff` stands for the byte 0xff), and valid text, a real backslash included,
+  is kept exactly as written. An escape and a real backslash followed by `udcff` look alike; the failure code
+  says which it is. Tested over real stdio: a real non-UTF-8 name on POSIX, and a synthetic failure record on
+  every OS.
+
+**Verification (Step 3).** Counts are in the review report.
+- Tests run on real files, real SQLite and fake embeddings with known geometry. All four tools run over installed
+  stdio from another directory, against a fake Ollama on a loopback port.
+- Real Ollama over installed stdio, six synthetic notes: 6 of 6 expected files ranked first, two of them found by
+  meaning alone. About 0.2 s per search.
+
+**Open limitations.**
+- The fingerprint is **metadata, not content** (D22): on Windows, a same-size edit that also restores mtime
+  is still served from the cache until it is noticed. Hashing up to 400 candidate files per search was too costly.
+- A file can change between its check and the reply. The text returned is then one version old, not a mixture.
+- **Nearest is not relevant:** the vector branch always returns something. There is no distance threshold; choosing
+  one needs the Phase 5 evaluation.
+- BM25 statistics include rows of ineligible sources, so hidden files can shift keyword scores slightly, but
+  they are never returned.
+- Keyword search does not stem (`run` does not match `running`) and does not segment Chinese or Japanese (D23).
+- The snippet is the start of the chunk, not the matching part.
+- Search is brute force over all vectors, as sqlite-vec does: fine for tens of thousands of chunks.
+- Document text returned by these tools is **untrusted**. The tool descriptions say so; containment is Phases 3-4.

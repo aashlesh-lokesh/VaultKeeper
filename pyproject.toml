@@ -20,6 +20,7 @@ dependencies = [
 [project.scripts]
 vaultkeeper = "vaultkeeper.agent.cli:main"
 vaultkeeper-fileops = "vaultkeeper.fileops.server:main"
+vaultkeeper-rag = "vaultkeeper.rag.server:main"
 
 [build-system]
 requires = ["uv_build>=0.11.24,<0.12.0"]
